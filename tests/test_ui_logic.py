@@ -1,0 +1,110 @@
+"""상주 앱의 Qt 없는 로직 테스트 (PySide6 없이도 돌아감)."""
+
+from pathlib import Path
+
+from desktop.ui_logic import (
+    ASSET_DIR, UiPrefs, bubble_duration_ms, bubble_html, default_position, find_character_image, notice_html, valid_position,
+)
+from logic_core.speech import EMOTION_STYLE
+
+
+def test_every_emotion_has_a_character_image():
+    # speech.py에 있는 모든 감정에 그림이 있어야 함
+    for emotion in EMOTION_STYLE:
+        path = find_character_image(emotion, ASSET_DIR)   # 기본 그림만 (사용자 그림과 상관없이)
+        assert path is not None and path.stem == emotion
+
+
+def test_png_is_preferred_over_svg(tmp_path):
+    (tmp_path / "happy.svg").write_text("<svg/>")
+    (tmp_path / "happy.png").write_bytes(b"png")
+    assert find_character_image("happy", tmp_path).suffix == ".png"
+
+
+def test_unknown_emotion_falls_back_to_neutral(tmp_path):
+    (tmp_path / "neutral.svg").write_text("<svg/>")
+    assert find_character_image("furious", tmp_path).name == "neutral.svg"
+    assert find_character_image("furious", Path(tmp_path / "empty")) is None
+
+
+def test_bubble_duration_grows_with_text_and_is_clamped():
+    assert bubble_duration_ms("짧") == 4000
+    assert bubble_duration_ms("가" * 30) > bubble_duration_ms("가" * 10)
+    assert bubble_duration_ms("가" * 1000) == 15000
+
+
+def test_bubble_html_escapes_text():
+    html = bubble_html("웅나!", "<script>x</script>\n둘째 줄")
+    assert "<script>" not in html and "&lt;script&gt;" in html
+    assert "<br>둘째 줄" in html
+    assert "&lt;b&gt;" in notice_html("<b>")
+
+
+def test_prefs_roundtrip_and_broken_file(tmp_path):
+    path = tmp_path / "ui.json"
+    UiPrefs(x=10, y=20).save(path)
+    assert UiPrefs.load(path) == UiPrefs(x=10, y=20)
+    path.write_text("{깨진 파일")
+    assert UiPrefs.load(path) == UiPrefs()
+    assert UiPrefs.load(tmp_path / "none.json") == UiPrefs()
+
+
+SCREEN = (0, 0, 1920, 1040)
+SIZE = (280, 380)
+
+
+def test_valid_position_on_screen():
+    assert valid_position(100, 100, SIZE, [SCREEN])
+
+
+def test_position_off_screen_is_rejected():
+    # 예전에 쓰던 오른쪽 보조 모니터 위치 (지금은 연결 안 됨)
+    assert not valid_position(2500, 300, SIZE, [SCREEN])
+    assert not valid_position(None, None, SIZE, [SCREEN])
+
+
+def test_position_on_second_monitor_is_kept():
+    second = (1920, 0, 1920, 1080)
+    assert valid_position(2500, 300, SIZE, [SCREEN, second])
+
+
+def test_mostly_off_screen_is_rejected():
+    assert not valid_position(1800, 100, SIZE, [SCREEN])   # 창 대부분이 화면 밖
+
+
+def test_default_position_is_bottom_right():
+    assert default_position(SIZE, SCREEN) == (1920 - 280 - 16, 1040 - 380 - 16)
+
+
+def test_notice_keeps_line_breaks():
+    assert "첫 줄<br>둘째 줄" in notice_html("첫 줄\n둘째 줄")
+
+
+def test_long_results_go_to_dialog():
+    from desktop.ui_logic import needs_dialog
+    assert not needs_dialog("에너지를 100%로 맞췄어요.")
+    assert needs_dialog("\n".join(["- 줄"] * 8))
+    assert needs_dialog("가" * 200)
+
+
+# ── "설정창 켜줘" ─────────────────────────────────────────
+import pytest
+
+from desktop.ui_logic import wants_settings
+
+
+@pytest.mark.parametrize("text", [
+    "옵션창 켜줘", "설정창 켜줘.", "/option", "/options", "/settings", "/설정", "/OPTION",
+    "설정 열어줘", "설정 좀 열어 줘", "환경설정 좀 보여줘", "옵션 창 띄워줘", "설정 화면 보여줄래?",
+    "세팅창 열어", "설정을 열어줘", "방부야 설정창 좀 켜줄래?", "open settings", "Open the options",
+])
+def test_wants_settings(text):
+    assert wants_settings(text)
+
+
+@pytest.mark.parametrize("text", [
+    "알람 설정해줘", "오늘 날씨 어때?", "설정이 뭐야?", "메모장 켜줘", "옵션이 몇 개야?",
+    "설정 바꿨어", "기본 설정값이 궁금해", "", "/memory",
+])
+def test_not_settings(text):
+    assert not wants_settings(text)

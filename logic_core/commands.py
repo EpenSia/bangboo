@@ -34,3 +34,71 @@ def parse_energy_command(text: str) -> float | None:
     if not 0 <= level <= 100:
         raise ValueError("에너지는 0~100% 사이로 넣어 주세요.")
     return level
+
+
+# ── 화면(터미널·상주 앱)과 상관없이 쓰는 공통 명령 ─────────
+# /quit, /debug처럼 화면마다 동작이 다른 명령은 각 화면에서 먼저 처리하고,
+# 나머지 '/'로 시작하는 말은 전부 여기로 보낸다. (LLM으로는 절대 보내지 않음)
+
+COMMON_HELP = [
+    ("/help", "도움말"),
+    ("/state", "방부 상태 보기"),
+    ("/memory", "방부가 기억하는 것 보기"),
+    ("/tools", "방부가 할 수 있는 일 보기"),
+    ("/energy", "에너지 보기 (테스트용 충전: /energy charge full, /energy charge 50%)"),
+]
+
+
+def help_text(extra: list[tuple[str, str]] | None = None) -> str:
+    rows = COMMON_HELP + (extra or [])
+    return "명령어\n" + "\n".join(f"  {cmd:<8} {desc}" for cmd, desc in rows)
+
+
+def is_command(text: str) -> bool:
+    return text.strip().startswith("/")
+
+
+def handle_command(core, text: str, extra_help: list[tuple[str, str]] | None = None) -> str:
+    """공통 명령을 처리하고, 화면에 보여 줄 글을 돌려준다.
+
+    core는 LogicCore (순환 import를 피하려고 타입 표시는 생략)."""
+    text = text.strip()
+    cmd = text.split()[0].lower()
+
+    if cmd == "/help":
+        return help_text(extra_help)
+
+    if cmd == "/state":
+        core.state.tick()
+        return core.state.to_prompt()
+
+    if cmd == "/memory":
+        lines = [core.memory.facts.to_prompt()]
+        episodes = core.memory.episodes.episodes
+        if episodes:
+            lines.append("[기억하는 일]")
+            lines += [f"- ({ep.created_at:%m-%d}, 중요도 {ep.importance}) {ep.text}" for ep in episodes]
+        return "\n".join(lines)
+
+    if cmd == "/tools":
+        schemas = core.tools.schemas()
+        if not schemas:
+            return "아직 할 수 있는 일이 없어요."
+        return "\n".join(
+            f"- {s['name']} [{core.tools.get(s['name']).permission}] {s['description']}" for s in schemas
+        )
+
+    if cmd == "/energy":
+        try:
+            level = parse_energy_command(text)
+        except ValueError as e:
+            return str(e)
+        if level is None:
+            core.state.tick()
+            return f"현재 에너지: {core.state.energy:.0f}%\n{core.state.to_prompt()}"
+        core.state.set_energy(level)
+        core.save()
+        return f"에너지를 {level:g}%로 맞췄어요.\n{core.state.to_prompt()}"
+
+    # 오타 난 명령이 LLM으로 넘어가 API 비용을 쓰지 않도록 여기서 막음
+    return f"'{text}'은(는) 모르는 명령이에요.\n\n{help_text(extra_help)}"

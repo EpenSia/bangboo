@@ -5,21 +5,53 @@
 명령어: /help 도움말, /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /energy 에너지 보기·충전, /debug 디버그 켜기·끄기, /quit 종료
 """
 
+from pathlib import Path
+
 from dotenv import load_dotenv
 
 from logic_core.abilities.apps import make_launch_tool
+from logic_core.abilities.cleanup import make_cleanup_tool, make_memory_tool
+from logic_core.abilities.documents import DOC_SYSTEM, Writer, make_document_tool, make_open_folder_tool
 from logic_core.abilities.weather import make_weather_tool
-from logic_core.commands import parse_energy_command
+from logic_core.abilities.web import (
+    browser_path_for, make_open_site_tool, make_open_url_tool, make_opener, make_search_tool,
+)
+from logic_core.commands import handle_command, is_command
 from logic_core.core import AnthropicLLM, LogicCore
+from logic_core.errors import describe_error
+from logic_core.keystore import KeyStore, resolve_api_key
+from logic_core.persona import with_subject_josa
+from logic_core.rag.assistant import RagIndexer, register_rag_tools
+from logic_core.rag.index import DocumentIndex
+from logic_core.speech import make_speech
 from logic_core.settings import Settings
 from logic_core.tools import ToolRegistry
 
 
-def build_tools(settings: Settings) -> ToolRegistry:
+def build_tools(settings: Settings, writer: Writer | None = None) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(make_weather_tool(settings))
     registry.register(make_launch_tool(settings.apps))   # 등록된 앱이 없으면 건너뜀
+    registry.register(make_cleanup_tool(lambda: settings.cleanup.min_age_days))   # 임시 파일 정리 (승인 필수)
+    registry.register(make_memory_tool())                                         # RAM 현황
+    refresh_web_tools(registry, settings, writer)
     return registry
+
+
+def refresh_web_tools(registry: ToolRegistry, settings: Settings, writer: Writer | None = None) -> None:
+    """웹·문서 도구를 지금 설정으로 (다시) 만든다. 설정 창에서 즐겨찾기·브라우저를 바꿨을 때도 부른다."""
+    opener = make_opener(browser_path_for(settings.browser, settings.apps))
+    registry.replace("search_web", make_search_tool(opener))
+    registry.replace("open_site", make_open_site_tool(settings.bookmarks, opener))   # 즐겨찾기가 없으면 빠짐
+    registry.replace("open_url", make_open_url_tool(opener))
+    registry.replace("open_documents_folder", make_open_folder_tool(settings.documents_folder()))
+    if writer is not None:
+        registry.replace("write_document", make_document_tool(settings.documents_folder(), writer))
+
+
+def llm_writer(get_llm) -> Writer:
+    """문서 작성용 writer. LLM은 키를 바꾸면 교체되므로, 쓸 때마다 지금 LLM을 가져온다."""
+    return lambda prompt: get_llm().write(DOC_SYSTEM, prompt)
 
 
 def ask_approval(message: str) -> bool:
@@ -27,15 +59,8 @@ def ask_approval(message: str) -> bool:
     return answer in ("y", "yes", "ㅇ", "응")
 
 
-HELP = """명령어
-  /help    도움말
-  /state   방부 상태 보기
-  /memory  방부가 기억하는 것 보기
-  /tools   방부가 할 수 있는 일 보기
-  /energy  에너지 보기 (테스트용 충전: /energy charge full, /energy charge 50%)
-  /debug   디버그 정보 켜기·끄기
-  /quit    종료
-"""
+# 터미널에서만 쓰는 명령 (공통 명령은 logic_core/commands.py)
+CLI_HELP = [("/debug", "디버그 정보 켜기·끄기"), ("/quit", "종료")]
 
 
 def notify(message: str) -> None:
@@ -45,11 +70,20 @@ def notify(message: str) -> None:
 def main() -> None:
     load_dotenv()
     settings = Settings.load()
-    tools = build_tools(settings)
-    core = LogicCore(AnthropicLLM(), tools=tools, approver=ask_approval, notifier=notify)
+    tools = build_tools(settings, writer=llm_writer(lambda: core.llm))   # core는 아래에서 만들어짐
+    # 문서 검색 (설정 창에서 켜고 폴더를 등록했을 때만). 방부 자신의 data 폴더는 읽지 않음
+    doc_index = DocumentIndex()
+    indexer = RagIndexer(doc_index, lambda: settings.rag, exclude=[Path("data")])
+    register_rag_tools(tools, doc_index, lambda: settings.rag)
+    if settings.rag.enabled:
+        indexer.start()
+    key, _source = resolve_api_key(KeyStore())   # 자격 증명 관리자 → .env 순서
+    core = LogicCore(AnthropicLLM(api_key=key), tools=tools, approver=ask_approval, notifier=notify,
+                     profile=settings.character)
+    name = settings.character.name
     debug = False
 
-    print("방부가 깨어났어요! (명령어는 /help)\n")
+    print(f"{with_subject_josa(name)} 깨어났어요! (명령어는 /help)\n")
     while True:
         try:
             text = input("나 > ").strip()
@@ -59,50 +93,28 @@ def main() -> None:
             continue
         if text == "/quit":
             break
-        if text == "/state":
-            core.state.tick()
-            print(core.state.to_prompt(), "\n")
-            continue
-        if text == "/memory":
-            print(core.memory.facts.to_prompt())
-            for ep in core.memory.episodes.episodes:
-                print(f"- ({ep.created_at:%m-%d}, 중요도 {ep.importance}) {ep.text}")
-            print()
-            continue
-        if text == "/tools":
-            for schema in tools.schemas():
-                print(f"- {schema['name']} [{tools.get(schema['name']).permission}] {schema['description']}")
-            print()
-            continue
         if text == "/debug":
             debug = not debug
             print(f"디버그 {'켜짐' if debug else '꺼짐'}\n")
             continue
-        if text.lower().startswith("/energy"):
-            try:
-                level = parse_energy_command(text)
-            except ValueError as e:
-                print(f"{e}\n")
-                continue
-            if level is not None:
-                core.state.set_energy(level)
-                core.save()
-                print(f"에너지를 {level:g}%로 맞췄어요.")
-            else:
-                core.state.tick()
-            print(f"현재 에너지: {core.state.energy:.0f}% / {core.state.to_prompt()}\n")
-            continue
-        if text == "/help":
-            print(HELP)
-            continue
-        if text.startswith("/"):
-            # 오타 난 명령이 LLM으로 넘어가 API 비용을 쓰지 않도록 여기서 막음
-            print(f"'{text}'은(는) 모르는 명령이에요.\n{HELP}")
+        if is_command(text):
+            print(handle_command(core, text, CLI_HELP), "\n")
             continue
 
-        reply = core.talk(text)
-        print(f"방부 > {reply.speech}")
-        print(f"       ({reply.subtitle})")
+        try:
+            reply = core.talk(text)
+        except Exception as e:   # API 오류가 나도 터미널 방부가 꺼지지 않게
+            info = describe_error(f"{type(e).__name__}: {e}")
+            print(f"{name} > (오류) {info.subtitle}")
+            if debug:
+                print(f"       {type(e).__name__}: {e}")
+            print()
+            continue
+        if reply.speech:   # 말소리가 있으면 말소리 + (뜻), 사람처럼 말하기면 뜻만
+            print(f"{name} > {reply.speech}")
+            print(f"       ({reply.subtitle})")
+        else:
+            print(f"{name} > {reply.subtitle}")
         if reply.remembered:
             print(f"       [기억함: {', '.join(r.get('value') or r.get('text', '') for r in reply.remembered)}]")
         if debug:
@@ -114,7 +126,8 @@ def main() -> None:
         print()
 
     core.save()
-    print("웅나... (방부가 잠들었어요)")
+    farewell = make_speech("잘 자요", "sleepy", settings.character.voice_pack())
+    print(f"{farewell} ({with_subject_josa(name)} 잠들었어요)".strip())
 
 
 if __name__ == "__main__":

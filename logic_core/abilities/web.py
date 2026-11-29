@@ -1,0 +1,214 @@
+"""웹 능력: 검색하기, 즐겨찾기 사이트 열기, 그 밖의 주소 열기.
+
+안전 원칙
+- LLM이 주소를 '추측'하면 틀리거나 피싱 사이트일 수 있다.
+  → 검색은 정해진 검색 엔진 주소로만, 사이트는 등록된 즐겨찾기로만 연다. (알림 후 실행)
+  → 목록에 없는 주소는 도메인을 보여 주고 허락을 받아야 연다. (승인 필수)
+- http/https 주소만 연다. 'user@host' 꼴처럼 주소를 속이는 형태는 막는다.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import urllib.parse
+import webbrowser
+from pathlib import Path
+from typing import Callable
+
+from logic_core.abilities.apps import _normalize
+from logic_core.tools import Tool, ToolError
+
+SEARCH_ENGINES = {
+    "naver": ("네이버", "https://search.naver.com/search.naver?query={q}"),
+    "google": ("구글", "https://www.google.com/search?q={q}"),
+    "youtube": ("유튜브", "https://www.youtube.com/results?search_query={q}"),
+    "daum": ("다음", "https://search.daum.net/search?q={q}"),
+}
+DEFAULT_ENGINE = "naver"
+
+DEFAULT_BOOKMARKS = {
+    "네이버": {"url": "https://www.naver.com", "aliases": ["naver"]},
+    "카카오맵": {"url": "https://map.kakao.com", "aliases": ["카카오 지도", "카카오맵 페이지"]},
+    "네이버 지도": {"url": "https://map.naver.com", "aliases": ["네이버맵"]},
+    "유튜브": {"url": "https://www.youtube.com", "aliases": ["youtube"]},
+}
+
+Opener = Callable[[str], None]
+
+
+# ── 주소 검사 ─────────────────────────────────────────────
+def check_url(url: str) -> str:
+    """열어도 되는 주소인지 검사하고, 정리된 주소를 돌려준다. 문제가 있으면 ToolError."""
+    url = url.strip()
+    if url and "://" not in url:
+        url = "https://" + url            # 'map.kakao.com'처럼 들어와도 열 수 있게
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        raise ToolError("http나 https 주소만 열 수 있어요.")
+    if not parts.hostname or "." not in parts.hostname:
+        raise ToolError("주소 형식이 올바르지 않아요.")
+    if "@" in parts.netloc:
+        raise ToolError("주소에 '@'가 들어간 형태는 진짜 사이트를 속이는 데 쓰일 수 있어서 열지 않아요.")
+    if any(c.isspace() for c in url):
+        raise ToolError("주소 안에 공백이 있어요.")
+    return url
+
+
+def domain_of(url: str) -> str:
+    return urllib.parse.urlsplit(url).hostname or url
+
+
+def build_search_url(query: str, engine: str = DEFAULT_ENGINE) -> str:
+    query = query.strip()
+    if not query:
+        raise ToolError("검색어를 알려 주세요.")
+    if engine not in SEARCH_ENGINES:
+        raise ToolError(f"모르는 검색 엔진이에요: {engine}")
+    return SEARCH_ENGINES[engine][1].format(q=urllib.parse.quote(query))
+
+
+# ── 브라우저로 열기 ───────────────────────────────────────
+def make_opener(browser_path: str = "") -> Opener:
+    """브라우저를 정해 두면 그 브라우저로, 아니면 기본 브라우저로 연다."""
+    path = browser_path.strip()
+    if path and Path(path).suffix.lower() == ".exe":
+        def open_with_browser(url: str) -> None:
+            subprocess.Popen([path, url])   # 주소를 인자로 넘김 (셸을 거치지 않음)
+        return open_with_browser
+
+    def open_default(url: str) -> None:
+        if not webbrowser.open(url):
+            raise ToolError("브라우저를 열지 못했어요.")
+    return open_default
+
+
+def browser_path_for(browser_app: str, apps: dict) -> str:
+    """설정의 '브라우저'(등록된 앱 이름)를 실행 파일 경로로 바꾼다. 없거나 .exe가 아니면 ""(기본 브라우저)."""
+    info = apps.get(browser_app or "")
+    path = (info or {}).get("path", "")
+    return path if Path(path).suffix.lower() == ".exe" else ""
+
+
+# ── 도구 ──────────────────────────────────────────────────
+def make_search_tool(opener: Opener) -> Tool:
+    engines = ", ".join(f"{k}({v[0]})" for k, v in SEARCH_ENGINES.items())
+
+    def run(args: dict) -> str:
+        engine = args.get("engine") or DEFAULT_ENGINE
+        url = build_search_url(str(args.get("query", "")), engine)
+        opener(url)
+        return f"{SEARCH_ENGINES[engine][0]}에서 '{args['query']}' 검색 결과를 열었어요."
+
+    return Tool(
+        name="search_web",
+        description=(
+            "브라우저에서 검색 결과 페이지를 연다. 검색 결과 내용을 읽지는 못하고 화면에 띄워 주기만 한다. "
+            f"엔진: {engines}. 주인이 엔진을 말하지 않으면 naver."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "검색어"},
+                "engine": {"type": "string", "enum": list(SEARCH_ENGINES)},
+            },
+            "required": ["query"],
+        },
+        func=run,
+        permission="notify",
+        describe_action=lambda a: f"{SEARCH_ENGINES.get(a.get('engine') or DEFAULT_ENGINE, ('검색',))[0]}에서 "
+                                  f"'{a.get('query', '')}'을(를) 검색할게요.",
+    )
+
+
+def resolve_bookmark(name: str, bookmarks: dict) -> str | None:
+    key = _normalize(name)
+    for site, info in bookmarks.items():
+        if any(_normalize(n) == key for n in [site, *info.get("aliases", [])]):
+            return site
+    return None
+
+
+def make_open_site_tool(bookmarks: dict, opener: Opener) -> Tool | None:
+    sites = {k: v for k, v in bookmarks.items() if (v.get("url") or "").strip()}
+    if not sites:
+        return None
+    listing = "; ".join(
+        f"{k} (별칭: {', '.join(v['aliases'])})" if v.get("aliases") else k for k, v in sites.items()
+    )
+
+    def run(args: dict) -> str:
+        site = resolve_bookmark(str(args.get("site", "")), sites)
+        if site is None:
+            raise ToolError(f"'{args.get('site')}'은(는) 즐겨찾기에 없어요. 등록된 사이트: {', '.join(sites)}")
+        opener(check_url(sites[site]["url"]))
+        return f"'{site}'을(를) 열었어요."
+
+    return Tool(
+        name="open_site",
+        description=f"주인이 즐겨찾기에 등록한 사이트를 브라우저로 연다. 등록된 사이트: {listing}",
+        input_schema={
+            "type": "object",
+            "properties": {"site": {"type": "string", "enum": list(sites)}},
+            "required": ["site"],
+        },
+        func=run,
+        permission="notify",
+        describe_action=lambda a: f"'{resolve_bookmark(str(a.get('site', '')), sites) or a.get('site')}' 사이트를 열게요.",
+    )
+
+
+def make_open_url_tool(opener: Opener) -> Tool:
+    def run(args: dict) -> str:
+        url = check_url(str(args.get("url", "")))
+        opener(url)
+        return f"{domain_of(url)} 페이지를 열었어요."
+
+    def describe(args: dict) -> str:
+        try:
+            url = check_url(str(args.get("url", "")))
+        except ToolError as e:
+            return f"주소를 열려고 했지만 문제가 있어요: {e}"
+        return f"즐겨찾기에 없는 사이트예요.\n사이트: {domain_of(url)}\n주소: {url}\n이 주소를 열게요."
+
+    return Tool(
+        name="open_url",
+        description=(
+            "즐겨찾기에 없는 웹 주소를 연다. 주인이 정확한 주소를 말했거나, 아주 잘 알려진 공식 사이트일 때만 쓴다. "
+            "열기 전에 주인의 허락을 받는다. 즐겨찾기에 있는 사이트는 open_site를 쓴다."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"url": {"type": "string", "description": "https://로 시작하는 주소"}},
+            "required": ["url"],
+        },
+        func=run,
+        permission="approve",
+        describe_action=describe,
+    )
+
+
+# ── 즐겨찾기 등록 검사 (설정 창 '웹·문서' 탭) ─────────────
+MAX_SITE_NAME_LEN = 20
+
+
+def validate_bookmark(name: str, url: str, aliases: list[str], bookmarks: dict, editing: str | None = None) -> str | None:
+    """문제가 있으면 이유를, 괜찮으면 None."""
+    name = name.strip()
+    if not name:
+        return "사이트 이름을 넣어 주세요."
+    if len(name) > MAX_SITE_NAME_LEN:
+        return f"사이트 이름은 {MAX_SITE_NAME_LEN}글자까지 넣을 수 있어요."
+    taken = {}
+    for other, info in bookmarks.items():
+        if other == editing:
+            continue
+        for word in [other, *info.get("aliases", [])]:
+            taken[_normalize(word)] = other
+    for word in [name, *aliases]:
+        if _normalize(word) in taken:
+            return f"'{word}'은(는) 이미 '{taken[_normalize(word)]}' 사이트에서 쓰고 있어요."
+    try:
+        check_url(url)
+    except ToolError as e:
+        return str(e)
+    return None

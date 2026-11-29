@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Protocol
 
 from logic_core.memory import BangbooMemory
+from logic_core.persona import CharacterProfile, build_persona
 from logic_core.speech import EMOTION_STYLE, make_speech
 from logic_core.state import EVENT_EFFECTS, BangbooState
 from logic_core.tools import ToolRegistry
@@ -29,10 +30,7 @@ from logic_core.tools import ToolRegistry
 USER_EVENTS = ["chat", "praise", "scold", "snack", "charge"]
 MAX_TOOL_ROUNDS = 5   # 한 번 말할 때 도구를 주고받는 최대 횟수 (무한 반복 방지)
 
-PERSONA = """너는 '방부'라는 작은 토끼 모양 AI 로봇이다. 주인의 PC 생활을 돕는 집사이고, 주인과 함께 지내는 것을 좋아한다.
-성격: 호기심 많고 다정하지만 감정 표현이 솔직하다. 칭찬받으면 신나고, 오래 방치되면 삐진다.
-말투: 짧고 귀엽게, 존댓말과 반말을 섞어 친근하게. 한두 문장으로 답한다.
-아래 '현재 상태'를 반드시 반영해서 답한다. 예를 들어 에너지가 거의 방전이면 졸린 티를 내고, 삐진 상태면 살짝 토라진 말투로 말한다."""
+# 누구인지·성격·말소리는 캐릭터 설정(persona.py)에서 만든다
 
 TOOL_RULES = """도구 사용 규칙:
 - 날씨, 앱 실행처럼 도구로 할 수 있는 일은 추측하지 말고 도구를 쓴다.
@@ -86,10 +84,11 @@ class LLM(Protocol):
 class AnthropicLLM:
     """Anthropic API로 LLM을 호출한다. 모델은 BANGBOO_MODEL 환경변수로 바꿀 수 있다."""
 
-    def __init__(self, model: str | None = None, max_tokens: int = 800):
+    def __init__(self, model: str | None = None, max_tokens: int = 800, api_key: str | None = None):
         import anthropic  # 테스트에서는 필요 없도록 여기서 import
 
-        self.client = anthropic.Anthropic()  # ANTHROPIC_API_KEY 환경변수 사용
+        # api_key를 주면 그 키를, 없으면 ANTHROPIC_API_KEY 환경변수(.env)를 사용
+        self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
         self.model = model or os.getenv("BANGBOO_MODEL", "claude-sonnet-5-5")
         self.max_tokens = max_tokens
 
@@ -110,6 +109,14 @@ class AnthropicLLM:
                 calls.append(ToolCall(block.id, block.name, dict(block.input)))
                 content.append({"type": "tool_use", "id": block.id, "name": block.name, "input": block.input})
         return LLMResponse("".join(texts), calls, content)
+
+    def write(self, system: str, prompt: str, max_tokens: int = 4000) -> str:
+        """대화와 별개로 긴 글(문서)을 쓴다. 대화용 답변 길이 제한보다 길게 쓸 수 있다."""
+        resp = self.client.messages.create(
+            model=self.model, max_tokens=max_tokens, system=system,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return "".join(block.text for block in resp.content if block.type == "text")
 
 
 # ── 응답 ──────────────────────────────────────────────────
@@ -175,12 +182,14 @@ class LogicCore:
         approver: Callable[[str], bool] | None = None,
         notifier: Callable[[str], None] | None = None,
         now: datetime | None = None,
+        profile: CharacterProfile | None = None,
     ):
         self.llm = llm
         self.data_dir = Path(data_dir)
         self.tools = tools or ToolRegistry()
         self.approver = approver or (lambda _msg: False)   # 기본값: 승인 필요한 일은 하지 않음
         self.notifier = notifier or (lambda _msg: None)
+        self.profile = profile or CharacterProfile()   # 설정 창에서 바꾸면 다음 대화부터 반영
         self.state = BangbooState.load(self.data_dir / "state.json")
         self.memory = BangbooMemory.load(self.data_dir / "memory")
         # 꺼져 있던 시간은 '잠'으로 처리 (에너지 충전, 서운함은 상한까지만)
@@ -188,7 +197,7 @@ class LogicCore:
 
     def build_system_prompt(self, user_text: str, now: datetime) -> str:
         return "\n\n".join([
-            PERSONA,
+            build_persona(self.profile),
             f"[지금 시각] {now:%Y-%m-%d %H:%M}",
             self.state.to_prompt(),
             self.memory.to_prompt(user_text, now=now),
@@ -248,7 +257,7 @@ class LogicCore:
 
         # 7. 웅나 말 생성
         return Reply(
-            speech=make_speech(data["subtitle"], emotion),
+            speech=make_speech(data["subtitle"], emotion, self.profile.voice_pack()),
             subtitle=data["subtitle"],
             emotion=emotion,
             user_event=data["user_event"],

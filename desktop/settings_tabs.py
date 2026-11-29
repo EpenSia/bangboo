@@ -1,0 +1,1341 @@
+"""설정 창의 '캐릭터'(이름·성격·말소리), '외형'(감정별 그림), '앱'(실행할 앱), '웹·문서'(즐겨찾기·브라우저·문서 폴더), '보안'(감시·발견·격리), '청소'(임시 파일·메모리), '문서 검색'(RAG 폴더) 탭."""
+
+from __future__ import annotations
+
+import html
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QGuiApplication, QImageReader, QMovie
+from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+
+from desktop.appearance import EMOTION_LABELS, EMOTIONS, AppearanceError, AppearanceStore, check_image_file
+from desktop.character import load_movie, load_pixmap
+from desktop.ui_logic import IMAGE_EXTS, find_character_image
+from logic_core.abilities.apps import (
+    MAX_APP_NAME_LEN, default_launcher, list_start_menu_apps, parse_aliases, validate_app_entry,
+)
+from logic_core.abilities.cleanup import CleanupReport, analyze, clean, read_memory_status, temp_roots
+from logic_core.abilities.documents import default_opener
+from logic_core.abilities.web import (
+    MAX_SITE_NAME_LEN, browser_path_for, check_url, make_opener, validate_bookmark,
+)
+from logic_core.security.assistant import run_defender_scan
+from logic_core.security.defender import DefenderStatusCache
+from logic_core.security.scanner import Finding, SecurityScanner
+from logic_core.rag.index import DocumentIndex
+from logic_core.persona import MAX_DESCRIPTION_LEN, MAX_NAME_LEN, PRESETS, CharacterProfile
+from logic_core.settings import Settings
+from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
+from logic_core.tools import ToolError
+
+PREVIEW_LINES = [("안녕하세요!", "happy"), ("오늘 일정이 세 개 남았어요!", "excited"),
+                 ("오래 기다렸어요...", "sad"), ("방금 뭐라고 했어요?", "confused")]
+
+
+# ── 캐릭터 탭 ─────────────────────────────────────────────
+class CharacterTab(QWidget):
+    profile_changed = Signal(object)   # CharacterProfile
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+
+        self.preset = QComboBox()
+        self.preset.addItem("프리셋 불러오기…")
+        self.preset.addItems(list(PRESETS))
+        self.preset.activated.connect(self._load_preset)
+
+        self.name = QLineEdit()
+        self.name.setMaxLength(MAX_NAME_LEN)
+        self.description = QPlainTextEdit()
+        self.description.setFixedHeight(90)
+        self.description.setPlaceholderText("어떤 성격인지, 어떻게 말하는지 적어 주세요.")
+
+        self.voice = QComboBox()
+        for pack in VOICE_PACKS.values():
+            self.voice.addItem(pack.label, pack.id)
+        self.voice.addItem("직접 만들기", "custom")
+        self.voice.currentIndexChanged.connect(self._update_custom_visibility)
+
+        # 직접 만들기: 시작 + 늘임×N + 끝  (예: 삐 + 요 → 삐요, 삐요요)
+        self.custom_start, self.custom_stretch, self.custom_end = (QLineEdit() for _ in range(3))
+        custom_row = QHBoxLayout()
+        for label, edit, hint in (("시작", self.custom_start, "삐"), ("늘임", self.custom_stretch, "요"),
+                                  ("끝", self.custom_end, "")):
+            edit.setMaxLength(MAX_SYLLABLE_LEN)
+            edit.setPlaceholderText(hint)
+            edit.setFixedWidth(60)
+            edit.textChanged.connect(self._update_preview)
+            custom_row.addWidget(QLabel(label))
+            custom_row.addWidget(edit)
+        custom_row.addStretch()
+        self.custom_box = QWidget()
+        self.custom_box.setLayout(custom_row)
+
+        self.preview = QLabel()
+        self.preview.setTextFormat(Qt.TextFormat.RichText)
+        self.preview.setStyleSheet("background:#FFFDF5; border:1px solid #2F5E5A; border-radius:8px; padding:6px;")
+        self.voice.currentIndexChanged.connect(self._update_preview)
+
+        save = QPushButton("저장")
+        save.clicked.connect(self._save)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(save)
+
+        form = QFormLayout()
+        form.addRow("프리셋", self.preset)
+        form.addRow("이름", self.name)
+        form.addRow("성격", self.description)
+        form.addRow("말소리", self.voice)
+        form.addRow("", self.custom_box)
+        form.addRow("미리보기", self.preview)
+
+        note = QLabel("말소리는 '웅나나!(안녕하세요!)'처럼 말풍선에 붙는 소리예요. "
+                      "'사람처럼 말하기'를 고르면 소리 없이 뜻만 보여요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#5b6b6a")
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addStretch()
+        layout.addLayout(buttons)
+
+        self._fill(settings.character)
+
+    def _fill(self, profile: CharacterProfile) -> None:
+        self.name.setText(profile.name)
+        self.description.setPlainText(profile.description)
+        index = self.voice.findData(profile.voice)
+        self.voice.setCurrentIndex(index if index >= 0 else 0)
+        self.custom_start.setText(profile.custom.get("start", ""))
+        self.custom_stretch.setText(profile.custom.get("stretch", ""))
+        self.custom_end.setText(profile.custom.get("end", ""))
+        self._update_custom_visibility()
+        self._update_preview()
+
+    def _load_preset(self, index: int) -> None:
+        if index <= 0:
+            return
+        self._fill(PRESETS[self.preset.itemText(index)])
+        self.preset.setCurrentIndex(0)   # 다시 고를 수 있게
+
+    def _form_profile(self) -> CharacterProfile:
+        return CharacterProfile(
+            name=self.name.text().strip(),
+            description=self.description.toPlainText().strip(),
+            voice=self.voice.currentData(),
+            custom={"start": self.custom_start.text(), "stretch": self.custom_stretch.text(),
+                    "end": self.custom_end.text()},
+        )
+
+    def _update_custom_visibility(self) -> None:
+        self.custom_box.setVisible(self.voice.currentData() == "custom")
+
+    def _update_preview(self) -> None:
+        try:
+            if self.voice.currentData() == "custom":
+                pack = custom_voice(self.custom_start.text(), self.custom_stretch.text(), self.custom_end.text())
+            else:
+                pack = VOICE_PACKS[self.voice.currentData()]
+        except ValueError as e:
+            self.preview.setText(f"<span style='color:#C0392B'>{html.escape(str(e))}</span>")
+            return
+        lines = []
+        for text, emotion in PREVIEW_LINES:
+            speech = make_speech(text, emotion, pack)
+            lines.append(f"<b>{html.escape(speech)}</b> ({text})" if speech else text)
+        self.preview.setText("<br>".join(lines))
+
+    def _save(self) -> None:
+        profile = self._form_profile()
+        if len(profile.description) > MAX_DESCRIPTION_LEN:
+            QMessageBox.warning(self, "방부", f"성격 설명은 {MAX_DESCRIPTION_LEN}글자까지 넣을 수 있어요.")
+            return
+        try:
+            profile.validate()
+        except ValueError as e:
+            QMessageBox.warning(self, "방부", str(e))
+            return
+        previous = self.settings.character
+        self.settings.character = profile
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            self.settings.character = previous
+            QMessageBox.warning(self, "방부", str(e))
+            return
+        self.profile_changed.emit(profile)
+        QMessageBox.information(self, "방부", "캐릭터 설정을 저장했어요. 다음 대화부터 바로 적용돼요.")
+
+
+# ── 외형 탭 ───────────────────────────────────────────────
+def qt_can_open(path: Path) -> bool:
+    """복사하기 전에 Qt가 실제로 읽을 수 있는 그림인지 확인 (확장자만 바꾼 가짜 파일 거르기)."""
+    if path.suffix.lower() == ".svg":
+        return QSvgRenderer(str(path)).isValid()
+    return QImageReader(str(path)).canRead()
+
+
+class EmotionSlot(QFrame):
+    """감정 하나의 그림 칸: 미리보기 + 드래그 앤 드롭 + 파일 찾기 + 기본값."""
+
+    changed = Signal()
+    PREVIEW = 84
+
+    def __init__(self, emotion: str, store: AppearanceStore):
+        super().__init__()
+        self.emotion = emotion
+        self.store = store
+        self._movie: QMovie | None = None
+        self.setAcceptDrops(True)
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.setStyleSheet("EmotionSlot { border:2px dashed #9BB8B3; border-radius:10px; }")
+
+        self.image = QLabel()
+        self.image.setFixedSize(self.PREVIEW, self.PREVIEW)
+        self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title = QLabel(f"<b>{EMOTION_LABELS[emotion]}</b> <span style='color:#7a8a89'>{emotion}</span>")
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.source = QLabel()
+        self.source.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.source.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        browse = QPushButton("파일 찾기")
+        browse.clicked.connect(self._browse)
+        self.reset_button = QPushButton("기본값")
+        self.reset_button.clicked.connect(self._reset)
+        buttons = QHBoxLayout()
+        buttons.addWidget(browse)
+        buttons.addWidget(self.reset_button)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.image, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.title)
+        layout.addWidget(self.source)
+        layout.addLayout(buttons)
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self._movie is not None:
+            self._movie.stop()
+            self.image.clear()
+            self._movie.deleteLater()
+            self._movie = None
+        custom = self.store.custom_image(self.emotion)
+        path = find_character_image(self.emotion)
+        if path is None:
+            self.image.setText("(없음)")
+        elif path.suffix.lower() == ".gif":
+            self._movie = load_movie(path, self.PREVIEW)
+            self.image.setMovie(self._movie)
+            self._movie.start()
+        else:
+            self.image.setPixmap(load_pixmap(path, self.PREVIEW))
+        if custom:
+            self.source.setText(f"내 그림 ({custom.suffix[1:]})")
+        elif path and path.parent == self.store.folder:
+            self.source.setText("내 '보통' 그림 사용 중")
+        else:
+            self.source.setText("기본 그림")
+        self.reset_button.setEnabled(custom is not None)
+
+    def _apply(self, file_path: str) -> None:
+        try:
+            path = check_image_file(file_path)
+            if not qt_can_open(path):
+                raise AppearanceError("그림 파일을 열 수 없어요. 파일이 손상됐거나 형식이 맞지 않아요.")
+            self.store.set_image(self.emotion, path)
+        except (AppearanceError, OSError) as e:
+            QMessageBox.warning(self, "방부", str(e))
+            return
+        self.changed.emit()
+
+    def _browse(self) -> None:
+        patterns = " ".join(f"*{ext}" for ext in IMAGE_EXTS)
+        file_path, _ = QFileDialog.getOpenFileName(self, f"'{EMOTION_LABELS[self.emotion]}' 그림 고르기", "",
+                                                   f"그림 ({patterns})")
+        if file_path:
+            self._apply(file_path)
+
+    def _reset(self) -> None:
+        self.store.reset(self.emotion)
+        self.changed.emit()
+
+    # 드래그 앤 드롭
+    @staticmethod
+    def _dropped_file(event) -> str | None:
+        urls = event.mimeData().urls() if event.mimeData().hasUrls() else []
+        if len(urls) != 1 or not urls[0].isLocalFile():
+            return None
+        path = urls[0].toLocalFile()
+        return path if Path(path).suffix.lower() in IMAGE_EXTS else None
+
+    def dragEnterEvent(self, event) -> None:
+        if self._dropped_file(event):
+            self.setStyleSheet("EmotionSlot { border:2px solid #2F5E5A; border-radius:10px; background:#EAF7F3; }")
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event) -> None:
+        self.setStyleSheet("EmotionSlot { border:2px dashed #9BB8B3; border-radius:10px; }")
+
+    def dropEvent(self, event) -> None:
+        self.dragLeaveEvent(event)
+        file_path = self._dropped_file(event)
+        if file_path:
+            event.acceptProposedAction()
+            self._apply(file_path)
+
+
+class AppearanceTab(QWidget):
+    appearance_changed = Signal()
+
+    def __init__(self, store: AppearanceStore):
+        super().__init__()
+        self.store = store
+
+        intro = QLabel(
+            "감정마다 그림을 끌어다 놓거나 '파일 찾기'로 고르세요. GIF 애니메이션도 돼요.<br>"
+            "<b>'보통' 그림만 바꿔도</b> 나머지 표정에 그 그림을 써요. "
+            "고른 그림은 복사해 두기 때문에 원본을 옮겨도 괜찮아요."
+        )
+        intro.setWordWrap(True)
+
+        grid = QGridLayout()
+        self.slots: list[EmotionSlot] = []
+        for i, emotion in enumerate(EMOTIONS):
+            slot = EmotionSlot(emotion, store)
+            slot.changed.connect(self._on_changed)
+            self.slots.append(slot)
+            grid.addWidget(slot, i // 4, i % 4)
+
+        reset_all = QPushButton("모두 기본 그림으로")
+        reset_all.clicked.connect(self._reset_all)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        buttons.addWidget(reset_all)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(intro)
+        layout.addLayout(grid)
+        layout.addStretch()
+        layout.addLayout(buttons)
+
+    def _on_changed(self) -> None:
+        for slot in self.slots:   # '보통'을 바꾸면 다른 칸 미리보기도 바뀌므로 전부 새로 그림
+            slot.refresh()
+        self.appearance_changed.emit()
+
+    def _reset_all(self) -> None:
+        answer = QMessageBox.question(self, "방부", "모든 표정을 기본 그림으로 되돌릴까요?")
+        if answer == QMessageBox.StandardButton.Yes:
+            self.store.reset_all()
+            self._on_changed()
+
+
+# ── 앱 탭 ─────────────────────────────────────────────────
+class StartMenuPicker(QDialog):
+    """시작 메뉴 앱 목록에서 하나 고르기 (Store 앱도 경로를 몰라도 등록 가능)."""
+
+    def __init__(self, apps: list[tuple[str, str]], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("시작 메뉴에서 앱 고르기")
+        self.setMinimumSize(380, 460)
+        self.apps = apps
+        self.chosen: tuple[str, str] | None = None
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("검색 (예: Claude)")
+        self.search.textChanged.connect(self._filter)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _item: self.accept())
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.search)
+        layout.addWidget(self.list)
+        layout.addWidget(buttons)
+        self._filter("")
+
+    def _filter(self, text: str) -> None:
+        self.list.clear()
+        key = text.strip().lower()
+        for name, path in self.apps:
+            if key in name.lower():
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, (name, path))
+                self.list.addItem(item)
+        if self.list.count():
+            self.list.setCurrentRow(0)
+
+    def accept(self) -> None:
+        item = self.list.currentItem()
+        if item is None:
+            return
+        self.chosen = item.data(Qt.ItemDataRole.UserRole)
+        super().accept()
+
+
+class AppsTab(QWidget):
+    apps_changed = Signal()
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+        self.editing: str | None = None   # 수정 중인 앱의 원래 이름 (새로 만들기면 None)
+
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["이름", "별칭", "경로"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._on_select)
+
+        self.name = QLineEdit()
+        self.name.setMaxLength(MAX_APP_NAME_LEN)
+        self.aliases = QLineEdit()
+        self.aliases.setPlaceholderText("쉼표로 구분 (예: 젠레스 존 제로, ZZZ)")
+        self.path = QLineEdit()
+        self.path.setPlaceholderText("실행 파일(.exe), 바로가기(.lnk) 또는 시작 메뉴에서 고르기")
+        browse = QPushButton("파일 찾기")
+        browse.clicked.connect(self._browse)
+        start_menu = QPushButton("시작 메뉴에서 찾기")
+        start_menu.clicked.connect(self._pick_from_start_menu)
+        path_row = QHBoxLayout()
+        path_row.addWidget(self.path)
+        path_row.addWidget(browse)
+        path_row.addWidget(start_menu)
+
+        form = QFormLayout()
+        form.addRow("이름", self.name)
+        form.addRow("별칭", self.aliases)
+        form.addRow("경로", path_row)
+
+        new = QPushButton("새로 만들기")
+        new.clicked.connect(self._clear_form)
+        self.delete_button = QPushButton("삭제")
+        self.delete_button.clicked.connect(self._delete)
+        test = QPushButton("실행해 보기")
+        test.clicked.connect(self._test_launch)
+        save = QPushButton("저장")
+        save.clicked.connect(self._save)
+        buttons = QHBoxLayout()
+        buttons.addWidget(new)
+        buttons.addWidget(self.delete_button)
+        buttons.addStretch()
+        buttons.addWidget(test)
+        buttons.addWidget(save)
+
+        note = QLabel("방부는 여기 등록된 앱만 실행해요. 이름이나 별칭으로 \"ZZZ 켜줘\"처럼 부르면 돼요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#5b6b6a")
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(note)
+        layout.addWidget(self.table)
+        layout.addLayout(form)
+        layout.addLayout(buttons)
+
+        self._reload_table()
+        self._clear_form()
+
+    # 목록
+    def _reload_table(self, select: str | None = None) -> None:
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        for row, (name, info) in enumerate(self.settings.apps.items()):
+            self.table.insertRow(row)
+            for col, text in enumerate([name, ", ".join(info.get("aliases", [])), info.get("path", "")]):
+                self.table.setItem(row, col, QTableWidgetItem(text))
+            if name == select:
+                self.table.selectRow(row)
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+
+    def _on_select(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        name = self.table.item(rows[0].row(), 0).text()
+        info = self.settings.apps.get(name, {})
+        self.editing = name
+        self.name.setText(name)
+        self.aliases.setText(", ".join(info.get("aliases", [])))
+        self.path.setText(info.get("path", ""))
+        self.delete_button.setEnabled(True)
+
+    def _clear_form(self) -> None:
+        self.editing = None
+        self.table.clearSelection()
+        for edit in (self.name, self.aliases, self.path):
+            edit.clear()
+        self.delete_button.setEnabled(False)
+        self.name.setFocus()
+
+    # 경로 고르기
+    def _browse(self) -> None:
+        file_path, _ = QFileDialog.getOpenFileName(self, "실행할 앱 고르기", "", "실행 파일 (*.exe *.lnk *.url)")
+        if file_path:
+            self.path.setText(str(Path(file_path)))   # Windows 경로 모양(\)으로
+            if not self.name.text().strip():
+                self.name.setText(Path(file_path).stem[:MAX_APP_NAME_LEN])
+
+    def _pick_from_start_menu(self) -> None:
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            apps = list_start_menu_apps()
+        except Exception as e:
+            apps, error = [], str(e)
+        else:
+            error = ""
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        if not apps:
+            QMessageBox.warning(self, "방부", error or "시작 메뉴 앱 목록을 찾지 못했어요.")
+            return
+        picker = StartMenuPicker(apps, self)
+        if picker.exec() and picker.chosen:
+            name, path = picker.chosen
+            self.path.setText(path)
+            if not self.name.text().strip():
+                self.name.setText(name[:MAX_APP_NAME_LEN])
+
+    # 저장 / 삭제 / 실행해 보기
+    def _save(self) -> None:
+        name, path = self.name.text().strip(), self.path.text().strip()
+        aliases = parse_aliases(self.aliases.text())
+        problem = validate_app_entry(name, path, aliases, self.settings.apps, editing=self.editing)
+        if problem:
+            QMessageBox.warning(self, "방부", problem)
+            return
+
+        previous = dict(self.settings.apps)
+        # 이름을 바꾼 경우 예전 항목을 지우되, 목록 순서는 유지
+        new_apps = {}
+        for old_name, info in self.settings.apps.items():
+            if old_name == self.editing:
+                new_apps[name] = {"path": path, "aliases": aliases}
+            else:
+                new_apps[old_name] = info
+        if self.editing is None:
+            new_apps[name] = {"path": path, "aliases": aliases}
+        self.settings.apps = new_apps
+        if not self._persist(previous):
+            return
+        self.editing = name
+        self._reload_table(select=name)
+        QMessageBox.information(self, "방부", f"'{name}'을(를) 저장했어요. 이제 \"{name} 켜줘\"라고 하면 실행할게요.")
+
+    def _delete(self) -> None:
+        if self.editing is None:
+            return
+        answer = QMessageBox.question(self, "방부", f"'{self.editing}'을(를) 목록에서 지울까요?")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        previous = dict(self.settings.apps)
+        self.settings.apps = {k: v for k, v in self.settings.apps.items() if k != self.editing}
+        if self._persist(previous):
+            self._reload_table()
+            self._clear_form()
+
+    def _persist(self, previous: dict) -> bool:
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            self.settings.apps = previous   # 저장에 실패하면 화면과 파일이 어긋나지 않게 되돌림
+            QMessageBox.warning(self, "방부", str(e))
+            return False
+        self.apps_changed.emit()
+        return True
+
+    def _test_launch(self) -> None:
+        path = self.path.text().strip()
+        problem = validate_app_entry(self.name.text().strip() or "시험", path, [], {}, None)
+        if problem:
+            QMessageBox.warning(self, "방부", problem)
+            return
+        try:
+            default_launcher(path)
+        except OSError as e:
+            QMessageBox.warning(self, "방부", f"실행하지 못했어요: {e}")
+
+
+# ── 웹·문서 탭 ────────────────────────────────────────────
+class WebTab(QWidget):
+    web_changed = Signal()
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+        self.editing: str | None = None
+
+        # 브라우저
+        self.browser = QComboBox()
+        self.browser.activated.connect(self._save_browser)
+        browser_note = QLabel("앱 탭에 등록한 브라우저(.exe) 중에서 고를 수 있어요.")
+        browser_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        # 즐겨찾기
+        self.table = QTableWidget(0, 3)
+        self.table.setHorizontalHeaderLabels(["이름", "별칭", "주소"])
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.setMinimumHeight(150)
+
+        self.name = QLineEdit()
+        self.name.setMaxLength(MAX_SITE_NAME_LEN)
+        self.aliases = QLineEdit()
+        self.aliases.setPlaceholderText("쉼표로 구분 (예: 카카오 지도)")
+        self.url = QLineEdit()
+        self.url.setPlaceholderText("https://map.kakao.com")
+
+        new = QPushButton("새로 만들기")
+        new.clicked.connect(self._clear_form)
+        self.delete_button = QPushButton("삭제")
+        self.delete_button.clicked.connect(self._delete)
+        test = QPushButton("열어 보기")
+        test.clicked.connect(self._test_open)
+        save = QPushButton("저장")
+        save.clicked.connect(self._save_bookmark)
+        buttons = QHBoxLayout()
+        buttons.addWidget(new)
+        buttons.addWidget(self.delete_button)
+        buttons.addStretch()
+        buttons.addWidget(test)
+        buttons.addWidget(save)
+
+        # 문서 폴더
+        self.docs = QLineEdit()
+        self.docs.setReadOnly(True)
+        change_docs = QPushButton("변경")
+        change_docs.clicked.connect(self._change_docs)
+        open_docs = QPushButton("폴더 열기")
+        open_docs.clicked.connect(self._open_docs)
+        reset_docs = QPushButton("기본값")
+        reset_docs.clicked.connect(self._reset_docs)
+        docs_row = QHBoxLayout()
+        docs_row.addWidget(self.docs)
+        docs_row.addWidget(change_docs)
+        docs_row.addWidget(open_docs)
+        docs_row.addWidget(reset_docs)
+
+        form = QFormLayout()
+        form.addRow("이름", self.name)
+        form.addRow("별칭", self.aliases)
+        form.addRow("주소", self.url)
+
+        top = QFormLayout()
+        top.addRow("브라우저", self.browser)
+        top.addRow("", browser_note)
+
+        site_note = QLabel("\"카카오맵 열어줘\"처럼 말하면 여기 등록된 사이트를 열어요. "
+                           "목록에 없는 주소는 열기 전에 꼭 허락을 받아요.")
+        site_note.setWordWrap(True)
+        site_note.setStyleSheet("color:#5b6b6a")
+        docs_note = QLabel("\"여행 계획 짜서 메모장에 써줘\"라고 하면 이 폴더에 .txt로 저장하고 열어요. "
+                           "기존 파일은 덮어쓰지 않아요.")
+        docs_note.setWordWrap(True)
+        docs_note.setStyleSheet("color:#5b6b6a")
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(top)
+        layout.addSpacing(6)
+        layout.addWidget(QLabel("<b>즐겨찾기 사이트</b>"))
+        layout.addWidget(site_note)
+        layout.addWidget(self.table)
+        layout.addLayout(form)
+        layout.addLayout(buttons)
+        layout.addSpacing(6)
+        layout.addWidget(QLabel("<b>문서 폴더</b>"))
+        layout.addWidget(docs_note)
+        layout.addLayout(docs_row)
+
+        self._reload()
+        self._clear_form()
+
+    def showEvent(self, event) -> None:
+        self._reload_browsers()   # 앱 탭에서 브라우저를 새로 등록했을 수 있음
+        super().showEvent(event)
+
+    def _reload(self, select: str | None = None) -> None:
+        self._reload_browsers()
+        self.docs.setText(str(self.settings.documents_folder()))
+        self.table.blockSignals(True)
+        self.table.setRowCount(0)
+        for row, (name, info) in enumerate(self.settings.bookmarks.items()):
+            self.table.insertRow(row)
+            for col, text in enumerate([name, ", ".join(info.get("aliases", [])), info.get("url", "")]):
+                self.table.setItem(row, col, QTableWidgetItem(text))
+            if name == select:
+                self.table.selectRow(row)
+        self.table.resizeColumnsToContents()
+        self.table.blockSignals(False)
+
+    def _reload_browsers(self) -> None:
+        self.browser.blockSignals(True)
+        self.browser.clear()
+        self.browser.addItem("기본 브라우저", "")
+        for name, info in self.settings.apps.items():
+            if browser_path_for(name, self.settings.apps):
+                self.browser.addItem(name, name)
+        index = self.browser.findData(self.settings.browser)
+        self.browser.setCurrentIndex(index if index >= 0 else 0)
+        self.browser.blockSignals(False)
+
+    def _persist(self, rollback) -> bool:
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            rollback()
+            QMessageBox.warning(self, "방부", str(e))
+            return False
+        self.web_changed.emit()
+        return True
+
+    # 브라우저
+    def _save_browser(self) -> None:
+        previous = self.settings.browser
+        self.settings.browser = self.browser.currentData() or ""
+
+        def rollback():
+            self.settings.browser = previous
+        self._persist(rollback)
+
+    # 즐겨찾기
+    def _on_select(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        name = self.table.item(rows[0].row(), 0).text()
+        info = self.settings.bookmarks.get(name, {})
+        self.editing = name
+        self.name.setText(name)
+        self.aliases.setText(", ".join(info.get("aliases", [])))
+        self.url.setText(info.get("url", ""))
+        self.delete_button.setEnabled(True)
+
+    def _clear_form(self) -> None:
+        self.editing = None
+        self.table.clearSelection()
+        for edit in (self.name, self.aliases, self.url):
+            edit.clear()
+        self.delete_button.setEnabled(False)
+
+    def _save_bookmark(self) -> None:
+        name, url = self.name.text().strip(), self.url.text().strip()
+        aliases = parse_aliases(self.aliases.text())
+        problem = validate_bookmark(name, url, aliases, self.settings.bookmarks, editing=self.editing)
+        if problem:
+            QMessageBox.warning(self, "방부", problem)
+            return
+        entry = {"url": check_url(url), "aliases": aliases}
+        previous = dict(self.settings.bookmarks)
+        updated = {}
+        for old, info in self.settings.bookmarks.items():
+            updated[name if old == self.editing else old] = entry if old == self.editing else info
+        if self.editing is None:
+            updated[name] = entry
+        self.settings.bookmarks = updated
+
+        def rollback():
+            self.settings.bookmarks = previous
+        if self._persist(rollback):
+            self.editing = name
+            self._reload(select=name)
+            QMessageBox.information(self, "방부", f"'{name}'을(를) 저장했어요. 이제 \"{name} 열어줘\"라고 하면 열게요.")
+
+    def _delete(self) -> None:
+        if self.editing is None:
+            return
+        if QMessageBox.question(self, "방부", f"'{self.editing}'을(를) 즐겨찾기에서 지울까요?") != QMessageBox.StandardButton.Yes:
+            return
+        previous = dict(self.settings.bookmarks)
+        self.settings.bookmarks = {k: v for k, v in self.settings.bookmarks.items() if k != self.editing}
+
+        def rollback():
+            self.settings.bookmarks = previous
+        if self._persist(rollback):
+            self._reload()
+            self._clear_form()
+
+    def _test_open(self) -> None:
+        try:
+            url = check_url(self.url.text())
+            make_opener(browser_path_for(self.settings.browser, self.settings.apps))(url)
+        except (ToolError, OSError) as e:
+            QMessageBox.warning(self, "방부", str(e))
+
+    # 문서 폴더
+    def _change_docs(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "문서를 저장할 폴더 고르기", str(self.settings.documents_folder()))
+        if folder:
+            self._set_docs(str(Path(folder)))
+
+    def _reset_docs(self) -> None:
+        self._set_docs("")
+
+    def _set_docs(self, value: str) -> None:
+        previous = self.settings.documents_dir
+        self.settings.documents_dir = value
+
+        def rollback():
+            self.settings.documents_dir = previous
+        if self._persist(rollback):
+            self.docs.setText(str(self.settings.documents_folder()))
+
+    def _open_docs(self) -> None:
+        folder = self.settings.documents_folder()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            default_opener(folder)
+        except OSError as e:
+            QMessageBox.warning(self, "방부", f"폴더를 열지 못했어요: {e}")
+
+
+# ── 보안 탭 ───────────────────────────────────────────────
+LEVEL_LABELS = {"high": "높음", "medium": "보통"}
+STATUS_LABELS = {"new": "확인 필요", "stopped": "꺼 둠", "quarantined": "격리됨", "trusted": "신뢰함", "gone": "사라짐"}
+
+
+class SecurityTab(QWidget):
+    security_changed = Signal(bool)   # 켜짐/꺼짐
+    scan_requested = Signal()
+
+    def __init__(self, scanner: SecurityScanner, defender: DefenderStatusCache | None = None):
+        super().__init__()
+        self.scanner = scanner
+        self.defender = defender
+        self.defender_label = QLabel()
+
+        self.enabled = QCheckBox("보안 감시 켜기")
+        self.enabled.toggled.connect(self._toggle)
+        consent = QLabel(
+            "켜면 아래 폴더에 <b>새로 생긴 실행 파일</b>, <b>자동 실행 등록</b>, <b>새로 실행된 프로그램</b>을 1분마다 확인해요. "
+            "파일 이름·위치·서명 같은 정보만 보고, 파일 내용은 읽거나 보내지 않아요. "
+            "켤 때 이미 있던 파일은 알리지 않아요.<br>"
+            "<span style='color:#C0392B'>방부의 감시는 백신을 대신하지 않는 보조 기능이에요.</span>"
+        )
+        consent.setWordWrap(True)
+
+        self.folders = QListWidget()
+        self.folders.setMaximumHeight(80)
+        add = QPushButton("폴더 추가")
+        add.clicked.connect(self._add_folder)
+        remove = QPushButton("선택 폴더 빼기")
+        remove.clicked.connect(self._remove_folder)
+        folder_buttons = QHBoxLayout()
+        folder_buttons.addWidget(add)
+        folder_buttons.addWidget(remove)
+        folder_buttons.addStretch()
+
+        self.autoruns = QCheckBox("자동 실행 항목도 감시 (시작프로그램 폴더, 레지스트리 Run)")
+        self.autoruns.toggled.connect(self._toggle_autoruns)
+        self.system = QCheckBox("시스템도 감시 (예약 작업·서비스, 새로 실행된 프로그램, 쉬는 동안 CPU를 많이 쓰는 프로그램)")
+        self.system.toggled.connect(self._toggle_system)
+
+        self.findings = QTableWidget(0, 4)
+        self.findings.setHorizontalHeaderLabels(["발견 시각", "파일", "위험도", "상태"])
+        self.findings.horizontalHeader().setStretchLastSection(True)
+        self.findings.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.findings.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.findings.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.findings.itemSelectionChanged.connect(self._show_detail)
+        self.detail = QLabel("발견 항목을 고르면 이유가 여기에 나와요.")
+        self.detail.setWordWrap(True)
+        self.detail.setStyleSheet("background:#FFFDF5; border:1px solid #9BB8B3; border-radius:6px; padding:6px;")
+
+        actions = QHBoxLayout()
+        self.action_buttons = []
+        for label, handler in (("끄기", self._terminate), ("격리", self._quarantine), ("신뢰", self._trust),
+                               ("Defender 검사", self._defender), ("위치 열기", self._open_location)):
+            b = QPushButton(label)
+            b.clicked.connect(handler)
+            actions.addWidget(b)
+            self.action_buttons.append(b)
+        actions.addStretch()
+        scan = QPushButton("지금 검사")
+        scan.clicked.connect(self._scan_now)
+        refresh = QPushButton("새로고침")
+        refresh.clicked.connect(self.refresh)
+        actions.addWidget(refresh)
+        actions.addWidget(scan)
+
+        self.quarantine = QListWidget()
+        self.quarantine.setMaximumHeight(70)
+        restore = QPushButton("선택 파일 복원")
+        restore.clicked.connect(self._restore)
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.enabled)
+        layout.addWidget(consent)
+        layout.addWidget(self.defender_label)
+        layout.addWidget(QLabel("<b>감시 폴더</b>"))
+        layout.addWidget(self.folders)
+        layout.addLayout(folder_buttons)
+        layout.addWidget(self.autoruns)
+        layout.addWidget(self.system)
+        layout.addWidget(QLabel("<b>발견한 것</b>"))
+        layout.addWidget(self.findings)
+        layout.addWidget(self.detail)
+        layout.addLayout(actions)
+        layout.addWidget(QLabel("<b>격리된 파일</b>"))
+        layout.addWidget(self.quarantine)
+        layout.addWidget(restore, alignment=Qt.AlignmentFlag.AlignRight)
+        self.refresh()
+
+    def showEvent(self, event) -> None:
+        self.refresh()
+        super().showEvent(event)
+
+    def refresh(self) -> None:
+        status = self.defender.get() if self.defender else None
+        text = status.summary() if status else "확인하지 못함 (잠시 뒤 새로고침하거나, 다른 백신을 쓰는 중일 수 있어요)"
+        color = "#C0392B" if status and status.realtime is False and not status.other_antivirus else "#2F5E5A"
+        self.defender_label.setText(f"Windows Defender: <span style='color:{color}'><b>{html.escape(text)}</b></span>")
+        state = self.scanner.state
+        for widget, value in ((self.enabled, state.enabled), (self.autoruns, state.watch_autoruns),
+                              (self.system, state.watch_system)):
+            widget.blockSignals(True)
+            widget.setChecked(value)
+            widget.blockSignals(False)
+        self.folders.clear()
+        self.folders.addItems(state.folders)
+
+        self._items = list(reversed(self.scanner.findings()))   # 최근 것부터
+        self.findings.setRowCount(0)
+        for row, f in enumerate(self._items):
+            self.findings.insertRow(row)
+            for col, text in enumerate([f.found_at.replace("T", " "), f.name,
+                                        LEVEL_LABELS.get(f.level, f.level), STATUS_LABELS.get(f.status, f.status)]):
+                self.findings.setItem(row, col, QTableWidgetItem(text))
+        self.findings.resizeColumnsToContents()
+        self._show_detail()
+
+        self.quarantine.clear()
+        for meta in self.scanner.quarantined():
+            item = QListWidgetItem(f"{Path(meta['original']).name}  ←  {meta['original']}  ({meta['quarantined_at']})")
+            item.setData(Qt.ItemDataRole.UserRole, meta["id"])
+            self.quarantine.addItem(item)
+
+    def _selected(self) -> Finding | None:
+        rows = self.findings.selectionModel().selectedRows()
+        return self._items[rows[0].row()] if rows else None
+
+    def _show_detail(self) -> None:
+        f = self._selected()
+        for b in self.action_buttons:
+            b.setEnabled(f is not None and f.status in ("new", "stopped"))
+        if f is not None and f.pid is None:
+            self.action_buttons[0].setEnabled(False)   # '끄기'는 실행 중으로 발견된 것만
+        if f is None:
+            self.detail.setText("발견 항목을 고르면 이유가 여기에 나와요.")
+            return
+        reasons = "".join(f"<br>· {html.escape(r)}" for r in f.reasons)
+        self.detail.setText(f"<b>{html.escape(f.name)}</b> ({html.escape(f.kind)}, 위험도 "
+                            f"{LEVEL_LABELS.get(f.level, f.level)})<br>{html.escape(f.path)}{reasons}")
+
+    # 켜기/끄기, 폴더
+    def _toggle(self, on: bool) -> None:
+        if on:
+            self.scanner.enable(self.scanner.state.folders or None, self.autoruns.isChecked())
+        else:
+            self.scanner.disable()
+        self.refresh()
+        self.security_changed.emit(on)
+
+    def _toggle_autoruns(self, on: bool) -> None:
+        with self.scanner.lock:
+            self.scanner.state.watch_autoruns = on
+            self.scanner.state.initialized = False if on else self.scanner.state.initialized   # 새 기준선
+            self.scanner._save()
+
+    def _toggle_system(self, on: bool) -> None:
+        with self.scanner.lock:
+            self.scanner.state.watch_system = on
+            if on:   # 다시 켜면 그 사이 생긴 것은 기준선으로 (한꺼번에 알리지 않게)
+                self.scanner.state.tasks = self.scanner.state.services = self.scanner.state.seen_processes = None
+            self.scanner._save()
+
+    def _add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "감시할 폴더 고르기")
+        if folder and str(Path(folder)) not in self.scanner.state.folders:
+            self.scanner.set_folders(self.scanner.state.folders + [str(Path(folder))])
+            self.refresh()
+
+    def _remove_folder(self) -> None:
+        item = self.folders.currentItem()
+        if item:
+            self.scanner.set_folders([f for f in self.scanner.state.folders if f != item.text()])
+            self.refresh()
+
+    # 조치
+    def _run_action(self, action, confirm: str | None = None) -> None:
+        f = self._selected()
+        if f is None:
+            return
+        if confirm and QMessageBox.question(self, "방부", confirm.format(name=f.name)) != QMessageBox.StandardButton.Yes:
+            return
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            message = action(f)
+        except (ValueError, OSError, ToolError) as e:
+            message = str(e)
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        QMessageBox.information(self, "방부", message)
+        self.refresh()
+
+    def _terminate(self) -> None:
+        self._run_action(lambda f: self.scanner.terminate(f.id),
+                         "실행 중인 '{name}'을(를) 끌까요?\n저장하지 않은 작업이 있다면 사라질 수 있어요.")
+
+    def _quarantine(self) -> None:
+        self._run_action(lambda f: self.scanner.quarantine(f.id),
+                         "'{name}'을(를) 격리할까요?\n지우지 않고 실행 못 하게 옮겨 두며, 나중에 복원할 수 있어요.")
+
+    def _trust(self) -> None:
+        self._run_action(lambda f: self.scanner.trust(f.id),
+                         "'{name}'을(를) 믿을 수 있는 파일로 기록할까요?\n직접 받은 파일이 맞을 때만 신뢰해 주세요.")
+
+    def _defender(self) -> None:
+        self._run_action(lambda f: run_defender_scan(Path(f.path)))
+
+    def _open_location(self) -> None:
+        f = self._selected()
+        if f is None:
+            return
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(["explorer", "/select,", f.path])   # 탐색기에서 파일을 선택한 채로 열기
+            else:
+                default_opener(Path(f.path).parent)
+        except OSError as e:
+            QMessageBox.warning(self, "방부", f"위치를 열지 못했어요: {e}")
+
+    def _restore(self) -> None:
+        item = self.quarantine.currentItem()
+        if item is None:
+            return
+        if QMessageBox.question(self, "방부", "이 파일을 원래 위치로 복원할까요?\n복원한 파일은 신뢰 목록에 들어가요.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            message = self.scanner.restore(item.data(Qt.ItemDataRole.UserRole))
+        except (ValueError, OSError) as e:
+            message = str(e)
+        QMessageBox.information(self, "방부", message)
+        self.refresh()
+
+    def _scan_now(self) -> None:
+        if not self.scanner.state.enabled:
+            QMessageBox.information(self, "방부", "먼저 '보안 감시 켜기'를 체크해 주세요.")
+            return
+        self.scan_requested.emit()
+        QMessageBox.information(self, "방부", "검사를 시작했어요. 잠시 뒤 '새로고침'을 눌러 결과를 확인해 주세요.")
+
+
+# ── 청소 탭 ───────────────────────────────────────────────
+EVERY_CHOICES = [("매일", 1), ("3일마다", 3), ("매주", 7)]
+AGE_CHOICES = [("1일 지난 파일", 1), ("3일 지난 파일", 3), ("7일 지난 파일", 7)]
+
+
+class CleanupTab(QWidget):
+    cleanup_changed = Signal()
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+
+        # 메모리
+        self.memory = QLabel("‘새로고침’을 누르면 메모리 사용 현황을 보여 줘요.")
+        self.memory.setWordWrap(True)
+        memory_refresh = QPushButton("메모리 현황 새로고침")
+        memory_refresh.clicked.connect(self._refresh_memory)
+        memory_note = QLabel("RAM은 Windows가 자동으로 관리해요. 억지로 비우면 효과가 잠깐이고 오히려 느려질 수 있어서, "
+                             "방부는 많이 쓰는 프로그램을 알려 드리는 것까지만 해요.")
+        memory_note.setWordWrap(True)
+        memory_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        # 임시 파일
+        self.plan = QLabel()
+        self.plan.setWordWrap(True)
+        analyze_button = QPushButton("분석")
+        analyze_button.clicked.connect(self._analyze)
+        clean_button = QPushButton("지금 정리")
+        clean_button.clicked.connect(self._clean_now)
+        temp_buttons = QHBoxLayout()
+        temp_buttons.addWidget(analyze_button)
+        temp_buttons.addWidget(clean_button)
+        temp_buttons.addStretch()
+
+        # 자동 정리
+        self.auto = QCheckBox("임시 파일 자동 정리 켜기")
+        self.every = QComboBox()
+        for label, days in EVERY_CHOICES:
+            self.every.addItem(label, days)
+        self.age = QComboBox()
+        for label, days in AGE_CHOICES:
+            self.age.addItem(label, days)
+        self.last = QLabel()
+        self.last.setStyleSheet("color:#5b6b6a")
+        for widget in (self.every, self.age):
+            widget.activated.connect(self._save_options)
+        self.auto.toggled.connect(self._save_options)
+
+        auto_form = QFormLayout()
+        auto_form.addRow("", self.auto)
+        auto_form.addRow("주기", self.every)
+        auto_form.addRow("정리 대상", self.age)
+        auto_form.addRow("마지막 자동 정리", self.last)
+
+        roots = ", ".join(str(r) for r in temp_roots())
+        temp_note = QLabel(f"정리 위치: {html.escape(roots)}<br>최근 파일과 지금 쓰고 있는 파일은 건드리지 않아요. "
+                           "지운 파일은 되돌릴 수 없어요.")
+        temp_note.setWordWrap(True)
+        temp_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<b>메모리 (RAM)</b>"))
+        layout.addWidget(self.memory)
+        layout.addWidget(memory_refresh, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(memory_note)
+        layout.addSpacing(8)
+        layout.addWidget(QLabel("<b>임시 파일</b>"))
+        layout.addWidget(temp_note)
+        layout.addWidget(self.plan)
+        layout.addLayout(temp_buttons)
+        layout.addSpacing(8)
+        layout.addWidget(QLabel("<b>자동 정리</b>"))
+        layout.addLayout(auto_form)
+        layout.addStretch()
+        self._fill()
+
+    def _fill(self) -> None:
+        c = self.settings.cleanup
+        self.auto.blockSignals(True)
+        self.auto.setChecked(c.auto)
+        self.auto.blockSignals(False)
+        for combo, value in ((self.every, c.every_days), (self.age, c.min_age_days)):
+            index = combo.findData(value)
+            combo.setCurrentIndex(index if index >= 0 else 0)
+        if c.last_run:
+            report = CleanupReport(**{k: v for k, v in c.last_report.items() if k in CleanupReport.__dataclass_fields__})
+            self.last.setText(f"{c.last_run.replace('T', ' ')} — {report.summary(done=True)}")
+        else:
+            self.last.setText("아직 없어요")
+
+    def _save_options(self, *_args) -> None:
+        c = self.settings.cleanup
+        previous = (c.auto, c.every_days, c.min_age_days)
+        c.auto, c.every_days, c.min_age_days = self.auto.isChecked(), self.every.currentData(), self.age.currentData()
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            c.auto, c.every_days, c.min_age_days = previous
+            QMessageBox.warning(self, "방부", str(e))
+            self._fill()
+            return
+        self.cleanup_changed.emit()
+
+    def _busy(self, work):
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            return work()
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+
+    def _refresh_memory(self) -> None:
+        status = self._busy(read_memory_status)
+        self.memory.setText(html.escape(status.summary()) if status else "메모리 정보를 읽지 못했어요.")
+
+    def _analyze(self) -> None:
+        plan = self._busy(lambda: analyze(None, self.settings.cleanup.min_age_days))
+        self.plan.setText(f"{html.escape(plan.summary(done=False))} (최근 파일 {plan.skipped_recent:,}개는 남겨 둬요)")
+
+    def _clean_now(self) -> None:
+        days = self.settings.cleanup.min_age_days
+        plan = self._busy(lambda: analyze(None, days))
+        if plan.files == 0:
+            QMessageBox.information(self, "방부", "지금은 정리할 임시 파일이 없어요.")
+            return
+        if QMessageBox.question(self, "방부", f"{plan.summary(done=False)}\n{days}일 넘은 파일만 지우고, "
+                                "지운 파일은 되돌릴 수 없어요. 정리할까요?") != QMessageBox.StandardButton.Yes:
+            return
+        report = self._busy(lambda: clean(None, days))
+        QMessageBox.information(self, "방부", report.summary(done=True))
+        self.plan.setText(html.escape(report.summary(done=True)))
+
+
+# ── 문서 검색 탭 ──────────────────────────────────────────
+class DocumentsTab(QWidget):
+    rag_changed = Signal(bool)     # 켜짐/꺼짐 또는 폴더 변경
+    reindex_requested = Signal()
+
+    def __init__(self, settings: Settings, index: DocumentIndex, is_running: Callable[[], bool] = lambda: False):
+        super().__init__()
+        self.settings = settings
+        self.index = index
+        self.is_running = is_running
+
+        self.enabled = QCheckBox("문서 검색 켜기")
+        self.enabled.toggled.connect(self._toggle)
+        consent = QLabel(
+            "등록한 폴더의 문서를 이 PC 안에서 색인해 두고, 방부에게 질문하면 <b>관련된 부분만</b> Claude API로 보내 답해요. "
+            "색인과 검색은 PC 안에서만 해서 비용이 들지 않아요.<br>"
+            "<b>.env, 키·인증서 파일, 이름에 secret·password·credential이 들어간 파일</b>과 .git·.venv·node_modules는 읽지 않아요."
+        )
+        consent.setWordWrap(True)
+
+        self.folders = QListWidget()
+        self.folders.setMaximumHeight(90)
+        add = QPushButton("폴더 추가")
+        add.clicked.connect(self._add_folder)
+        remove = QPushButton("선택 폴더 빼기")
+        remove.clicked.connect(self._remove_folder)
+        reindex = QPushButton("지금 다시 읽기")
+        reindex.clicked.connect(self._reindex)
+        refresh = QPushButton("새로고침")
+        refresh.clicked.connect(self.refresh)
+        buttons = QHBoxLayout()
+        for b in (add, remove):
+            buttons.addWidget(b)
+        buttons.addStretch()
+        buttons.addWidget(refresh)
+        buttons.addWidget(reindex)
+
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        self.status.setStyleSheet("color:#5b6b6a")
+
+        # 비용 없이 검색만 미리 해 보기
+        self.query = QLineEdit()
+        self.query.setPlaceholderText("검색 시험 (예: 상태 엔진 규칙) — Enter")
+        self.query.returnPressed.connect(self._try_search)
+        self.results = QLabel()
+        self.results.setWordWrap(True)
+        self.results.setTextFormat(Qt.TextFormat.RichText)
+        self.results.setStyleSheet("background:#FFFDF5; border:1px solid #9BB8B3; border-radius:6px; padding:6px;")
+
+        layout = QVBoxLayout(self)
+        layout.addWidget(self.enabled)
+        layout.addWidget(consent)
+        layout.addWidget(QLabel("<b>문서 폴더</b>"))
+        layout.addWidget(self.folders)
+        layout.addLayout(buttons)
+        layout.addWidget(self.status)
+        layout.addWidget(QLabel("<b>검색 시험</b> (API를 쓰지 않아요)"))
+        layout.addWidget(self.query)
+        layout.addWidget(self.results)
+        layout.addStretch()
+        self.refresh()
+
+    def showEvent(self, event) -> None:
+        self.refresh()
+        super().showEvent(event)
+
+    def refresh(self) -> None:
+        rag = self.settings.rag
+        self.enabled.blockSignals(True)
+        self.enabled.setChecked(rag.enabled)
+        self.enabled.blockSignals(False)
+        self.folders.clear()
+        self.folders.addItems(rag.folders)
+        st = self.index.status
+        text = f"색인된 파일 {st.files:,}개, 조각 {st.chunks:,}개"
+        if st.updated_at:
+            text += f" · 마지막으로 읽은 시각 {st.updated_at.replace('T', ' ')}"
+        if st.skipped:
+            text += f" · 읽지 못한 파일 {st.skipped:,}개"
+        if self.is_running():
+            text += " · <b>지금 읽는 중…</b>"
+        if st.errors:
+            text += "<br>" + "<br>".join(html.escape(e) for e in st.errors[:3])
+        self.status.setText(text)
+
+    def _save(self, rollback) -> bool:
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            rollback()
+            QMessageBox.warning(self, "방부", str(e))
+            self.refresh()
+            return False
+        self.rag_changed.emit(self.settings.rag.enabled)
+        return True
+
+    def _toggle(self, on: bool) -> None:
+        previous = self.settings.rag.enabled
+        if on and not self.settings.rag.folders:
+            QMessageBox.information(self, "방부", "먼저 '폴더 추가'로 읽을 폴더를 골라 주세요.")
+            self.refresh()
+            return
+        self.settings.rag.enabled = on
+
+        def rollback():
+            self.settings.rag.enabled = previous
+        self._save(rollback)
+        self.refresh()
+
+    def _add_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "방부가 읽을 문서 폴더 고르기")
+        if not folder:
+            return
+        folder = str(Path(folder))
+        if folder in self.settings.rag.folders:
+            return
+        previous = list(self.settings.rag.folders)
+        self.settings.rag.folders.append(folder)
+
+        def rollback():
+            self.settings.rag.folders = previous
+        if self._save(rollback) and self.settings.rag.enabled:
+            self.reindex_requested.emit()
+        self.refresh()
+
+    def _remove_folder(self) -> None:
+        item = self.folders.currentItem()
+        if item is None:
+            return
+        previous = list(self.settings.rag.folders)
+        self.settings.rag.folders = [f for f in previous if f != item.text()]
+
+        def rollback():
+            self.settings.rag.folders = previous
+        if self._save(rollback):
+            self.reindex_requested.emit()   # 뺀 폴더의 문서를 색인에서 정리
+        self.refresh()
+
+    def _reindex(self) -> None:
+        if not self.settings.rag.enabled:
+            QMessageBox.information(self, "방부", "먼저 '문서 검색 켜기'를 체크해 주세요.")
+            return
+        self.reindex_requested.emit()
+        QMessageBox.information(self, "방부", "다시 읽기 시작했어요. 잠시 뒤 '새로고침'을 눌러 확인해 주세요.")
+
+    def _try_search(self) -> None:
+        hits = self.index.search(self.query.text(), k=5)
+        if not hits:
+            self.results.setText("찾은 내용이 없어요.")
+            return
+        rows = []
+        for h in hits:
+            preview = html.escape(h.text[:160]).replace("\n", " ")
+            rows.append(f"<b>{html.escape(Path(h.path).name)}</b> ({h.start_line}~{h.end_line}줄) "
+                        f"<span style='color:#7a8a89'>{preview}…</span>")
+        self.results.setText("<br>".join(rows))

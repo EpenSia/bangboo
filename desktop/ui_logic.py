@@ -1,0 +1,266 @@
+"""상주 앱에서 Qt와 상관없는 로직 (테스트하기 쉽게 따로 분리).
+
+- 감정 → 캐릭터 그림 파일 찾기
+- 말풍선을 몇 초 동안 띄울지
+- 말풍선 HTML 만들기
+- 창 위치 저장/불러오기 (화면 밖이면 버림)
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import re
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+ASSET_DIR = Path("assets/character")     # 기본 그림 (Git에 올라감)
+CUSTOM_DIR = Path("data/appearance")     # 사용자가 고른 그림 (설정 창 '외형' 탭)
+# 같은 폴더에 같은 감정 그림이 여러 개면 앞쪽 확장자를 씀
+IMAGE_EXTS = (".gif", ".png", ".jpg", ".jpeg", ".svg")
+FALLBACK_EMOTION = "neutral"
+
+
+def find_character_image(emotion: str, folders: Path | tuple[Path, ...] = (CUSTOM_DIR, ASSET_DIR)) -> Path | None:
+    """감정에 맞는 그림을 찾는다.
+
+    순서: 사용자 그림(그 감정) → 사용자 neutral → 기본 그림(그 감정) → 기본 neutral → 없으면 None
+    사용자가 neutral만 바꿔도 모든 표정이 그 그림으로 나와서, 기본 캐릭터와 섞여 보이지 않는다."""
+    if isinstance(folders, Path):
+        folders = (folders,)
+    for folder in folders:
+        for name in (emotion, FALLBACK_EMOTION):
+            for ext in IMAGE_EXTS:
+                path = folder / f"{name}{ext}"
+                if path.exists():
+                    return path
+    return None
+
+
+def bubble_duration_ms(text: str, minimum: int = 4000, maximum: int = 15000) -> int:
+    """글자 수에 맞춰 말풍선 표시 시간을 정한다 (한 글자당 약 0.12초)."""
+    return max(minimum, min(maximum, 2500 + len(text) * 120))
+
+
+def bubble_html(speech: str, subtitle: str) -> str:
+    """'웅나나!'는 굵게, 뜻은 그 아래 회색으로. 말소리가 없으면(사람처럼 말하기) 뜻만 보통 글씨로."""
+    t = html.escape(subtitle).replace("\n", "<br>")
+    if not speech:
+        return t
+    return f"<b>{html.escape(speech)}</b><br><span style='color:#5b6b6a'>{t}</span>"
+
+
+def notice_html(text: str) -> str:
+    body = html.escape(text).replace("\n", "<br>")
+    return f"<span style='color:#2F5E5A'>🔔 {body}</span>"
+
+
+def needs_dialog(text: str, max_lines: int = 5, max_chars: int = 160) -> bool:
+    """말풍선에 다 안 들어가는 긴 글(/memory, /tools, /help 결과 등)은 별도 창으로 보여 준다."""
+    return text.count("\n") + 1 > max_lines or len(text) > max_chars
+
+
+# ── 창 위치 ───────────────────────────────────────────────
+@dataclass
+class UiPrefs:
+    x: int | None = None
+    y: int | None = None
+
+    @classmethod
+    def load(cls, path: str | Path) -> UiPrefs:
+        path = Path(path)
+        if not path.exists():
+            return cls()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return cls(x=data.get("x"), y=data.get("y"))
+        except (json.JSONDecodeError, OSError):
+            return cls()
+
+    def save(self, path: str | Path) -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(asdict(self)), encoding="utf-8")
+
+
+Rect = tuple[int, int, int, int]   # (x, y, 너비, 높이)
+
+
+def valid_position(x: int | None, y: int | None, size: tuple[int, int], screens: list[Rect]) -> bool:
+    """저장된 위치가 지금 연결된 화면 중 하나 안에 창의 절반 이상 걸쳐 있는지.
+    (모니터를 떼어 냈을 때 방부가 화면 밖에서 사라지는 걸 막음)"""
+    if x is None or y is None:
+        return False
+    w, h = size
+    for sx, sy, sw, sh in screens:
+        overlap_w = min(x + w, sx + sw) - max(x, sx)
+        overlap_h = min(y + h, sy + sh) - max(y, sy)
+        if overlap_w >= w / 2 and overlap_h >= h / 2:
+            return True
+    return False
+
+
+def default_position(size: tuple[int, int], screen: Rect, margin: int = 16) -> tuple[int, int]:
+    """기본 위치: 화면 오른쪽 아래 (작업 표시줄 위)."""
+    sx, sy, sw, sh = screen
+    w, h = size
+    return sx + sw - w - margin, sy + sh - h - margin
+
+
+# ── "설정창 켜줘" 알아듣기 ─────────────────────────────────
+# LLM을 거치지 않고 바로 처리한다. API 키가 잘못됐을 때도 설정 창은 열려야 하기 때문.
+# 여기서 못 알아들은 표현은 LLM이 open_settings 도구로 처리한다.
+
+TAB_API = "API 키"
+TAB_CHARACTER = "캐릭터"
+TAB_APPEARANCE = "외형"
+TAB_APPS = "앱"
+TAB_WEB = "웹·문서"
+TAB_SECURITY = "보안"
+TAB_CLEANUP = "청소"
+TAB_RAG = "문서 검색"
+
+SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG}   # 특정 탭을 바로 여는 명령
+
+_SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
+_SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
+_OPEN_VERB = r"(?:열|켜|띄|보여|들어가|불러|open|show)"
+_SETTINGS_PATTERN = re.compile(
+    rf"{_SETTINGS_NOUN}{_SETTINGS_PLACE}\s*(?:을|를|좀|창)?\s*(?:좀\s*)?{_OPEN_VERB}"
+    rf"|\b(?:open|show)\s+(?:the\s+)?(?:option|options|setting|settings)\b",
+    re.IGNORECASE,
+)
+
+# 특정 탭을 바로 여는 말: "말투 고양이로 바꿔줘", "외형 바꾸고 싶어", "API 키 변경할래"
+_CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여)"
+_TAB_NOUNS = [
+    (TAB_APPEARANCE, r"(?:외형|겉모습|스킨|캐릭터\s*(?:그림|이미지|모습))"),
+    (TAB_CHARACTER, r"(?:목소리|말투|말소리|울음소리|캐릭터|성격)"),
+    (TAB_API, r"(?:api\s*키|api\s*key|에이피아이\s*키)"),
+]
+_TAB_PATTERNS = [
+    (tab, re.compile(rf"{noun}\S*(?:\s+\S+){{0,2}}?\s*{_CHANGE_VERB}", re.IGNORECASE))
+    for tab, noun in _TAB_NOUNS
+]
+# 웹·문서 탭: "즐겨찾기 등록해줘", "문서 폴더 바꿀래", "즐겨찾기 목록 보여줘"
+# ('즐겨찾기에 있는 유튜브 열어줘'는 사이트를, '문서 폴더 열어줘'는 폴더를 여는 말이므로 여기서 잡지 않음)
+_WEB_NOUN = r"(?:즐겨\s*찾기|북마크|사이트\s*목록|문서\s*폴더|저장\s*폴더|기본\s*브라우저|브라우저\s*설정)"
+_TAB_PATTERNS.append((TAB_WEB, re.compile(
+    rf"{_WEB_NOUN}\S*\s*(?:좀\s*)?(?:바꾸|바꿔|바꿀|변경|등록|추가|관리|설정|고치|고쳐)"
+    r"|(?:즐겨\s*찾기|북마크|사이트\s*목록|브라우저\s*설정)\s*(?:목록|창|설정)?\s*(?:좀\s*)?(?:열|켜|띄|보여)",
+)))
+
+# 보안 탭: "보안 설정 열어줘", "감시 폴더 바꿀래", "보안 감시 켜줘"
+# ('보안 확인해줘'는 결과를 묻는 말이라 방부(LLM)가 security_report로 대답함)
+_TAB_PATTERNS.append((TAB_SECURITY, re.compile(
+    r"(?:보안|감시)\s*(?:설정|탭|폴더|옵션)\S*\s*(?:좀\s*)?(?:열|켜|띄|보여|바꾸|바꿔|바꿀|변경|추가)"
+    r"|보안\s*감시\s*(?:를|좀)?\s*(?:켜|꺼|끄|설정)",
+)))
+
+# 청소 탭: "청소 설정 열어줘", "자동 청소 설정 바꿀래" ('임시 파일 정리해줘'는 방부가 직접 정리)
+_TAB_PATTERNS.append((TAB_CLEANUP, re.compile(
+    r"(?:자동\s*)?(?:청소|정리)\s*(?:설정|탭|옵션|주기)\S*\s*(?:좀\s*)?(?:열|켜|띄|보여|바꾸|바꿔|바꿀|변경)",
+)))
+
+# 문서 검색 탭: "문서 검색 설정 열어줘", "자료 폴더 추가할래" ('문서에서 ○○ 찾아줘'는 방부가 직접 검색)
+_TAB_PATTERNS.append((TAB_RAG, re.compile(
+    r"(?:문서\s*검색|자료\s*검색|자료\s*폴더|검색\s*폴더|rag)\s*(?:설정|탭|폴더|옵션)?\S*\s*(?:좀\s*)?"
+    r"(?:열|켜|띄|보여|바꾸|바꿔|바꿀|변경|추가|등록)",
+    re.IGNORECASE,
+)))
+
+# 앱 탭: "앱 등록해줘", "프로그램 추가하고 싶어", "앱 목록 보여줘"
+# ('메모장 앱 켜줘'는 앱 실행이므로 '등록·추가·목록·관리'가 꼭 붙어야 함)
+_TAB_PATTERNS.append((TAB_APPS, re.compile(
+    r"(?:앱|어플|프로그램)\s*(?:목록|등록|추가|관리)\S*\s*(?:좀\s*)?(?:해|하|할|열|켜|띄|보여|싶)",
+)))
+
+
+def settings_target(text: str) -> str | None:
+    """설정 창을 열라는 말이면 열 탭 이름을, 탭이 정해지지 않았으면 ""를, 아니면 None을 돌려준다."""
+    t = text.strip()
+    if not t:
+        return None
+    first = t.split()[0].lower()
+    if first in TAB_COMMANDS:
+        return TAB_COMMANDS[first]
+    for tab, pattern in _TAB_PATTERNS:
+        if pattern.search(t):
+            return tab
+    if first in SETTINGS_COMMANDS or _SETTINGS_PATTERN.search(t):
+        return ""
+    return None
+
+
+def wants_settings(text: str) -> bool:
+    """'설정창 켜줘', '옵션 열어 줘', '말투 바꿔줘', 'open settings' 같은 말인지."""
+    return settings_target(text) is not None
+
+
+# ── 입력 기록 (↑/↓로 예전에 한 말 다시 부르기) ─────────────
+class InputHistory:
+    """PowerShell처럼 ↑로 이전 입력, ↓로 다음 입력을 불러온다.
+
+    - 쓰던 중에 ↑를 누르면 쓰던 글을 기억해 두고, ↓로 끝까지 내려오면 다시 돌려준다.
+    - 바로 앞과 같은 말은 한 번만 기록한다.
+    - data/input_history.json에 저장해서 껐다 켜도 유지된다 (최근 max_items개).
+    """
+
+    def __init__(self, path: str | Path | None = "data/input_history.json", max_items: int = 100):
+        self.path = Path(path) if path else None
+        self.max_items = max_items
+        self.items: list[str] = self._load()
+        self._index: int | None = None   # None = 기록을 둘러보는 중이 아님
+        self._draft = ""
+
+    def add(self, text: str) -> None:
+        text = text.strip()
+        self.reset()
+        if not text or (self.items and self.items[-1] == text):
+            return
+        self.items.append(text)
+        self.items = self.items[-self.max_items:]
+        self._save()
+
+    def previous(self, current: str) -> str:
+        """↑: 한 칸 이전 입력. 더 이전이 없으면 가장 오래된 입력에 머문다."""
+        if not self.items:
+            return current
+        if self._index is None:
+            self._draft = current
+            self._index = len(self.items)
+        self._index = max(0, self._index - 1)
+        return self.items[self._index]
+
+    def next(self, current: str) -> str:
+        """↓: 한 칸 다음 입력. 가장 최근을 지나면 쓰던 글로 돌아온다."""
+        if self._index is None:
+            return current
+        self._index += 1
+        if self._index >= len(self.items):
+            self._index = None
+            return self._draft
+        return self.items[self._index]
+
+    def reset(self) -> None:
+        self._index = None
+        self._draft = ""
+
+    def _load(self) -> list[str]:
+        if not self.path or not self.path.exists():
+            return []
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return [str(x) for x in data][-self.max_items:] if isinstance(data, list) else []
+        except (json.JSONDecodeError, OSError):
+            return []
+
+    def _save(self) -> None:
+        if not self.path:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(json.dumps(self.items, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass   # 기록 저장 실패는 대화에 영향 없음

@@ -86,3 +86,88 @@ def make_launch_tool(apps: dict, launcher: Launcher = default_launcher) -> Tool 
         permission="notify",
         describe_action=lambda args: f"'{al.resolve(str(args.get('app', ''))) or args.get('app')}'을(를) 실행할게요.",
     )
+
+
+# ── 앱 등록 (설정 창 '앱' 탭) ──────────────────────────────
+MAX_APP_NAME_LEN = 20
+LAUNCHABLE_EXTS = {".exe", ".lnk", ".url"}
+# 스크립트는 실행 내용을 바꿔치기 당하기 쉬워서 등록하지 않는다 (보안)
+BLOCKED_EXTS = {".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".scr", ".msi"}
+STORE_APP_PREFIX = "shell:AppsFolder\\"
+
+
+def parse_aliases(text: str) -> list[str]:
+    """'젠레스 존 제로, ZZZ ,  ' → ['젠레스 존 제로', 'ZZZ'] (중복 제거, 순서 유지)"""
+    seen, result = set(), []
+    for alias in text.split(","):
+        alias = alias.strip()
+        if alias and _normalize(alias) not in seen:
+            seen.add(_normalize(alias))
+            result.append(alias)
+    return result
+
+
+def validate_app_entry(name: str, path: str, aliases: list[str], apps: dict, editing: str | None = None) -> str | None:
+    """앱 등록 내용을 검사한다. 문제가 있으면 이유를, 괜찮으면 None.
+
+    editing: 수정 중인 앱의 원래 이름 (자기 자신과는 중복 검사를 하지 않음)"""
+    name, path = name.strip(), path.strip()
+    if not name:
+        return "앱 이름을 넣어 주세요."
+    if len(name) > MAX_APP_NAME_LEN:
+        return f"앱 이름은 {MAX_APP_NAME_LEN}글자까지 넣을 수 있어요."
+    if not path:
+        return "실행할 파일 경로를 넣어 주세요."
+
+    # 이름·별칭이 다른 앱과 겹치면 "젠존제 켜줘"가 어느 앱인지 모호해짐
+    taken = {}
+    for other, info in apps.items():
+        if other == editing:
+            continue
+        for word in [other, *info.get("aliases", [])]:
+            taken[_normalize(word)] = other
+    for word in [name, *aliases]:
+        if _normalize(word) in taken:
+            return f"'{word}'은(는) 이미 '{taken[_normalize(word)]}' 앱에서 쓰고 있어요."
+
+    if path.startswith(STORE_APP_PREFIX) or "://" in path:
+        return None   # Store 앱(shell:AppsFolder\…)이나 steam:// 같은 주소
+    suffix = Path(path).suffix.lower()
+    if suffix in BLOCKED_EXTS:
+        return f"보안을 위해 {suffix} 파일은 등록할 수 없어요. 실행 파일(.exe)이나 바로가기(.lnk)를 골라 주세요."
+    if suffix not in LAUNCHABLE_EXTS:
+        return "실행 파일(.exe), 바로가기(.lnk, .url), Store 앱만 등록할 수 있어요."
+    if Path(path).is_absolute() and not Path(path).exists():
+        return "그 경로에 파일이 없어요. 경로를 확인해 주세요."
+    return None
+
+
+def list_start_menu_apps(runner: Callable[[list[str]], str] | None = None) -> list[tuple[str, str]]:
+    """시작 메뉴에 있는 앱 목록 [(이름, 실행 경로)]. Windows 전용 (Get-StartApps).
+
+    Store 앱도 'shell:AppsFolder\\앱ID'로 실행할 수 있어서, 설치 폴더를 몰라도 등록할 수 있다."""
+    import json
+
+    command = [
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "Get-StartApps | Select-Object Name, AppID | ConvertTo-Json -Compress",
+    ]
+    if runner is None:
+        def runner(cmd: list[str]) -> str:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # 검은 창이 깜빡이지 않게
+            done = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=flags)
+            return done.stdout.decode("utf-8", errors="replace")
+
+    try:
+        output = runner(command).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ToolError(f"시작 메뉴 앱 목록을 가져오지 못했어요 ({e})") from e
+    if not output:
+        return []
+    data = json.loads(output)
+    if isinstance(data, dict):   # 앱이 하나면 리스트가 아니라 객체로 옴
+        data = [data]
+    apps = [(str(d.get("Name", "")).strip(), STORE_APP_PREFIX + str(d.get("AppID", "")).strip())
+            for d in data if d.get("Name") and d.get("AppID")]
+    return sorted(apps, key=lambda a: a[0].lower())

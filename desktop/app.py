@@ -1,0 +1,501 @@
+"""방부 상주 앱 (트레이 + 캐릭터 창 + 설정 창).
+
+    python -m desktop          (콘솔 창과 함께 실행: 오류 메시지 확인용)
+    pythonw -m desktop         (콘솔 창 없이 실행)
+
+API 키는 설정 창에서 등록하면 Windows 자격 증명 관리자에 저장된다.
+예전처럼 .env에 키가 있으면 그것도 쓸 수 있다 (설정 창에서 등록하라고 안내함).
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from datetime import date, datetime
+
+from dotenv import load_dotenv
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+
+from desktop.character import CharacterWindow, load_pixmap
+from desktop.fullscreen import idle_seconds, is_fullscreen_app_active
+from desktop.appearance import AppearanceStore
+from desktop.settings_dialog import SettingsDialog
+from desktop.ui_logic import (
+    SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_RAG, TAB_SECURITY, TAB_WEB,
+    find_character_image,
+    needs_dialog,
+    settings_target,
+)
+from desktop.worker import ApprovalBridge, TalkWorker
+from logic_core.abilities.apps import make_launch_tool
+from logic_core.chat import build_tools, llm_writer, refresh_web_tools
+from logic_core.commands import handle_command, is_command
+from logic_core.core import AnthropicLLM, LogicCore, summarize_tools
+from logic_core.errors import describe_error
+from logic_core.keystore import KeyStore, resolve_api_key
+from logic_core.persona import CharacterProfile, make_example
+from logic_core.settings import Settings
+from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
+from logic_core.abilities.weather import get_weather
+from logic_core.proactive import (
+    BreakReminderTrigger, DailyBriefingTrigger, LonelyTrigger, LowEnergyTrigger, WeatherLine, greeting_text,
+)
+from logic_core.rag.assistant import RagIndexer, register_rag_tools
+from logic_core.rag.index import DocumentIndex
+from logic_core.security.assistant import SecurityTrigger, register_security_tools
+from logic_core.security.defender import DefenderStatusCache, DefenderTrigger
+from logic_core.security.scanner import ScanLoop, SecurityScanner
+from logic_core.triggers import KeyExpiryTrigger, Notice, NoticeManager
+from logic_core.speech import make_speech
+from logic_core.tools import Tool
+
+# 상주 앱에서만 쓰는 명령 (공통 명령은 logic_core/commands.py)
+APP_HELP = [
+    ("/option", "설정 창 열기 (/settings, /설정 도 같음). '말투 바꿔줘', '외형 바꿔줘'처럼 말해도 돼요"),
+    ("/apps", "설정 창의 '앱' 탭 열기 (실행할 앱 등록)"),
+    ("/web", "설정 창의 '웹·문서' 탭 열기 (즐겨찾기 사이트, 브라우저, 문서 폴더)"),
+    ("/security", "설정 창의 '보안' 탭 열기 (감시 켜기, 발견 항목, 격리 파일)"),
+    ("/clean", "설정 창의 '청소' 탭 열기 (임시 파일 정리, 메모리 현황, 자동 청소)"),
+    ("/docs", "설정 창의 '문서 검색' 탭 열기 (방부가 읽을 문서 폴더 등록)"),
+    ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
+    ("/notice", "먼저 말 걸기 시험 (조용한 시간과 상관없이 지금 기분으로 인사)"),
+    ("/debug", "말풍선에 사용한 도구 표시 켜기·끄기"),
+    ("/hide", "방부 숨기기 (트레이 아이콘으로 다시 보기)"),
+    ("/quit", "방부 종료"),
+]
+
+
+class MissingApiKey(Exception):
+    pass
+
+
+class MissingKeyLLM:
+    """키가 없을 때 대신 들어가는 LLM. 부르면 '키 없음' 오류를 낸다."""
+
+    def chat(self, *args, **kwargs):
+        raise MissingApiKey("API 키가 아직 없어요.")
+
+    def write(self, *args, **kwargs):
+        raise MissingApiKey("API 키가 아직 없어요.")
+
+
+class BangbooApp(QObject):
+    """QObject로 만들어야 다른 스레드에서 온 시그널이 UI 스레드에서 처리된다."""
+
+    talk_requested = Signal(str)       # → 작업자 스레드의 TalkWorker.run
+    settings_requested = Signal(str)   # 작업자 스레드(open_settings 도구) → UI 스레드 (열 탭 이름)
+
+    def __init__(self, app: QApplication):
+        super().__init__()
+        self.app = app
+        self.debug = False
+        self._dialogs = []   # 열려 있는 결과 창 (참조를 잡아 두지 않으면 바로 사라짐)
+        self.window = CharacterWindow()
+        self.bridge = ApprovalBridge()
+        self.store = KeyStore()
+        self.appearance = AppearanceStore()
+        self.scanner = SecurityScanner()          # 보안 감시 (설정 창 '보안' 탭에서 켜야 동작)
+        self.scan_loop = ScanLoop(self.scanner)
+        self.defender = DefenderStatusCache()     # Defender 실시간 보호 상태 (배경에서 30분마다)
+        self.settings_dialog: SettingsDialog | None = None
+
+        # ── API 키 ──
+        key, source = resolve_api_key(self.store)
+
+        # ── 로직코어 준비 ──
+        self.settings = Settings.load()
+        tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm))
+        tools.register(self._open_settings_tool())
+        register_security_tools(tools, self.scanner, self.defender)
+        # ── 문서 검색 (RAG): 방부 자신의 data 폴더(기억·보안 기록)는 절대 색인하지 않음 ──
+        self.doc_index = DocumentIndex()
+        self.indexer = RagIndexer(self.doc_index, lambda: self.settings.rag, exclude=[Path("data")])
+        register_rag_tools(tools, self.doc_index, lambda: self.settings.rag)
+        if self.settings.rag.enabled:
+            self.indexer.start()
+        self.core = LogicCore(
+            self._make_llm(key), tools=tools,
+            approver=self.bridge.approve, notifier=self.bridge.notify,
+            profile=self.settings.character,
+        )
+
+        # ── LLM 호출은 별도 스레드에서 ──
+        self.worker_thread = QThread()
+        self.worker = TalkWorker(self.core)
+        self.worker.moveToThread(self.worker_thread)
+        self.window.message_sent.connect(self._on_message)
+        self.talk_requested.connect(self.worker.run)   # 스레드가 달라서 자동으로 큐 연결
+        self.worker.finished.connect(self._on_reply)
+        self.worker.failed.connect(self._on_error)
+        self.worker_thread.start()
+
+        self.bridge.ask.connect(self._ask_approval)
+        self.bridge.notice.connect(self.window.show_notice)
+        self.settings_requested.connect(self.open_settings)
+
+        # ── 트레이 ──
+        self.tray = QSystemTrayIcon(self._tray_icon(), self.app)
+        self.tray.setToolTip(self.core.profile.name)
+        self.tray_menu = self.window.build_menu(self._menu_actions())
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+        self.window.menu_requested.connect(lambda pos: self.window.build_menu(self._menu_actions()).exec(pos))
+
+        # ── 능동 트리거: 1분마다 '먼저 말할 것'이 있는지 확인 ──
+        self.weather_line = WeatherLine(lambda: get_weather({}, self.settings))   # 배경에서 오늘 날씨 준비
+        self.weather_line.get()
+        self.daily = DailyBriefingTrigger(self._current_state, self.weather_line.get)
+        self.notices = NoticeManager([
+            KeyExpiryTrigger(self.store.info),
+            self.daily,                                            # 하루 첫 인사 + 날씨
+            LonelyTrigger(self._current_state),                    # 오래 말을 안 걸면 (삐지면 삐진 말투로)
+            LowEnergyTrigger(self._current_state),                 # 배터리 부족
+            BreakReminderTrigger(self._current_state, idle_seconds),   # 2시간 넘게 쉬지 않으면
+            SecurityTrigger(self.scanner),                         # 새 의심 파일·자동 실행 등록
+            DefenderTrigger(self.defender, lambda: self.scanner.state.enabled),   # 실시간 보호 꺼짐
+            CleanupReportTrigger(lambda: self.settings.cleanup),   # 자동 청소 결과
+        ])
+        if self.scanner.state.enabled:
+            self.scan_loop.start()
+        self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))   # 방해 금지 상태 반영
+        self.notice_timer = QTimer(self)
+        self.notice_timer.timeout.connect(self._check_notices)
+        self.notice_timer.start(60_000)
+        QTimer.singleShot(8_000, self._check_notices)   # 첫 인사가 끝난 뒤 한 번
+
+        # ── 임시 파일 자동 정리: 1시간마다 '할 때가 됐는지' 확인 (설정에서 켰을 때만) ──
+        self.cleaner = AutoCleaner(lambda: self.settings.cleanup, self._save_cleanup)
+        self.cleanup_timer = QTimer(self)
+        self.cleanup_timer.timeout.connect(self._maybe_cleanup)
+        self.cleanup_timer.start(60 * 60_000)
+        QTimer.singleShot(5 * 60_000, self._maybe_cleanup)   # 켜고 5분 뒤 한 번
+
+        # ── 첫 인사 ──
+        self.window.set_emotion(self.core.state.emotion())
+        self.window.show()
+        if source == "none":
+            self._say("저를 깨우려면 API 키가 필요해요. 설정 창에서 등록해 주세요!", "confused")
+            self.open_settings(TAB_API, first_run=True)
+        else:
+            # 오랜만인지, 삐졌는지, 지쳤는지에 따라 인사가 달라짐
+            text, emotion = greeting_text(self.core.state, datetime.now())
+            if source == "env":
+                text += " (지금은 .env의 키를 쓰고 있어요. 'API 키 바꿔줘'라고 하면 더 안전하게 등록할 수 있어요.)"
+            self._say(text, emotion)
+            self.daily.greeted_on = date.today()   # 오늘 브리핑에서는 날씨만
+        # 방부를 켠 것도 만난 것 → 켜자마자 '오래 안 왔네' 알림이 뜨지 않게
+        self.core.state.last_interaction = datetime.now()
+
+    # ── LLM / 키 ──────────────────────────────────────────
+    @staticmethod
+    def _make_llm(key: str | None):
+        return AnthropicLLM(api_key=key) if key else MissingKeyLLM()
+
+    @Slot(object)
+    def _on_key_changed(self, key) -> None:
+        # 진행 중인 대화는 예전 키로 끝나고, 다음 대화부터 새 키를 씀
+        self.core.llm = self._make_llm(key)
+        if key:
+            self._say("새 키로 다시 깨어났어요! 이제 이야기할 수 있어요.", "happy")
+        else:
+            self._say("키가 삭제됐어요. 새 키를 넣어 주기 전까지는 대답할 수 없어요.", "sad")
+
+    def _open_settings_tool(self) -> Tool:
+        """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
+        tabs = [TAB_API, TAB_CHARACTER, TAB_APPEARANCE, TAB_APPS, TAB_WEB, TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
+
+        def run(args: dict) -> str:
+            tab = args.get("tab") if args.get("tab") in tabs else ""
+            self.settings_requested.emit(tab)   # 작업자 스레드 → UI 스레드
+            return f"설정 창을 열었어요{f' ({tab} 탭)' if tab else ''}."
+        return Tool(
+            name="open_settings",
+            description=(
+                "설정 창을 연다. 주인이 설정·옵션을 원하거나, API 키를 바꾸고 싶어 하거나(API 키 탭), "
+                "이름·성격·말소리를 바꾸고 싶어 하거나(캐릭터 탭), 그림·외형을 바꾸고 싶어 하거나(외형 탭), "
+                "실행할 앱을 등록·수정하고 싶어 하거나(앱 탭), "
+                "즐겨찾기 사이트·브라우저·문서 폴더를 바꾸고 싶어 하거나(웹·문서 탭), "
+                "보안 감시를 켜거나 감시 폴더·격리 파일을 관리하고 싶어 하거나(보안 탭), "
+                "자동 청소를 설정하고 싶어 하거나(청소 탭), 문서 검색 폴더를 등록하고 싶어 할 때(문서 검색 탭) 쓴다."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {"tab": {"type": "string", "enum": tabs, "description": "열 탭 (모르면 비움)"}},
+            },
+            func=run,
+            permission="free",
+        )
+
+    # ── 설정 창 ───────────────────────────────────────────
+    @Slot(str)
+    def open_settings(self, tab: str | None = None, first_run: bool = False) -> None:
+        if self.settings_dialog is None:
+            self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
+                                                  first_run=first_run, defender=self.defender,
+                                                  index=self.doc_index, indexer_running=lambda: self.indexer.running)
+            self.settings_dialog.rag_changed.connect(self._on_rag_changed)
+            self.settings_dialog.reindex_requested.connect(self.indexer.reindex_now)
+            self.settings_dialog.key_changed.connect(self._on_key_changed)
+            self.settings_dialog.profile_changed.connect(self._on_profile_changed)
+            self.settings_dialog.appearance_changed.connect(self._on_appearance_changed)
+            self.settings_dialog.apps_changed.connect(self._on_apps_changed)
+            self.settings_dialog.web_changed.connect(self._on_web_changed)
+            self.settings_dialog.security_changed.connect(self._on_security_changed)
+            self.settings_dialog.security_scan_requested.connect(self.scan_loop.scan_now)
+        self.settings_dialog.open_tab(tab if isinstance(tab, str) else None)   # 메뉴에서 오면 bool이 들어옴
+
+    @Slot(object)
+    def _on_profile_changed(self, profile: CharacterProfile) -> None:
+        self.core.profile = profile   # 다음 대화부터 새 이름·성격·말소리
+        self.tray.setToolTip(profile.name)
+        self._say(f"이제 '{profile.name}'(으)로 이렇게 말할게요!", "happy")
+
+    @Slot()
+    def _on_apps_changed(self) -> None:
+        # 앱 실행 도구를 새 목록으로 다시 만든다 (앱이 하나도 없으면 도구를 뺌)
+        self.core.tools.replace("launch_app", make_launch_tool(self.settings.apps))
+        refresh_web_tools(self.core.tools, self.settings, llm_writer(lambda: self.core.llm))   # 브라우저 경로도 앱 목록을 씀
+        self._say("앱 목록을 새로 외웠어요!", "happy")
+
+    @Slot(bool)
+    def _on_rag_changed(self, on: bool) -> None:
+        if on:
+            self.indexer.start()
+            self.indexer.reindex_now()
+        else:
+            self.indexer.stop()
+
+    @Slot(bool)
+    def _on_security_changed(self, on: bool) -> None:
+        if on:
+            self.scan_loop.start()
+            self._say("보안 감시를 시작했어요! 지금 있는 파일은 기억만 해 두고, 새로 생기는 것만 살펴볼게요.", "happy")
+        else:
+            self.scan_loop.stop()
+            self._say("보안 감시를 껐어요.", "neutral")
+
+    @Slot()
+    def _on_web_changed(self) -> None:
+        refresh_web_tools(self.core.tools, self.settings, llm_writer(lambda: self.core.llm))
+        self._say("웹·문서 설정을 새로 외웠어요!", "happy")
+
+    @Slot()
+    def _on_appearance_changed(self) -> None:
+        self.window.reload_appearance()
+        self.tray.setIcon(self._tray_icon())
+        self._say("새 모습 어때요?", "happy")
+
+    # ── 말하기 ────────────────────────────────────────────
+    def _say(self, subtitle: str, emotion: str) -> None:
+        """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이)."""
+        pack = self.core.profile.voice_pack()
+        self.window.say(make_speech(subtitle, emotion, pack), subtitle, emotion)
+
+    # ── 대화 ──────────────────────────────────────────────
+    @Slot(str)
+    def _on_message(self, text: str) -> None:
+        # "설정창 켜줘", "/option" 등: LLM 없이 바로 처리 (키가 잘못됐을 때도 열려야 함)
+        target = settings_target(text)
+        if target is not None:
+            self.open_settings(target)
+            self._say(f"'{target}' 설정을 열었어요!" if target else "설정 창을 열었어요!", "happy")
+            return
+        # '/'로 시작하면 명령: LLM으로 보내지 않고 바로 처리 (API 비용 없음)
+        if is_command(text):
+            self._run_command(text)
+            return
+        self.window.set_busy(True)
+        example = make_example(self.core.profile.voice_pack())
+        self.window.show_thinking(f"{example}…?" if example else "")
+        self.talk_requested.emit(text)
+
+    @Slot(object)
+    def _on_reply(self, reply) -> None:
+        self.window.set_busy(False)
+        subtitle = reply.subtitle
+        if self.debug and reply.tools_used:
+            subtitle += "\n" + summarize_tools(reply.tools_used).strip()
+        self.window.say(reply.speech, subtitle, reply.emotion)
+
+    @Slot(str)
+    def _on_error(self, message: str) -> None:
+        self.window.set_busy(False)
+        info = describe_error(message)   # 크레딧 부족, 키 만료, 한도 초과 등을 알아듣기 쉽게
+        self._say(info.subtitle, info.emotion)
+        if info.open_api_settings:
+            self.open_settings(TAB_API)
+        if self.debug:   # 디버그 중이면 원문도 같이 보여 줌
+            self._show_dialog("오류 원문", message)
+
+    # ── 명령 ──────────────────────────────────────────────
+    def _run_command(self, text: str) -> None:
+        cmd = text.split()[0].lower()
+        if cmd == "/quit":
+            self.quit()
+            return
+        if cmd == "/hide":
+            self.window.input.hide()
+            self.window.hide()
+            self.tray.showMessage("방부", "트레이 아이콘을 클릭하면 다시 나타나요.")
+            return
+        if cmd == "/notice":
+            # 조용한 시간·한도와 상관없이 지금 상태로 인사를 해 봄 (테스트용)
+            text, emotion = greeting_text(self.core.state, datetime.now())
+            weather = self.weather_line.get()
+            self._say(f"{text} {weather}" if weather else text, emotion)
+            return
+        if cmd == "/dnd":
+            self._toggle_dnd()
+            return
+        if cmd == "/debug":
+            self.debug = not self.debug
+            self.window.show_notice(f"디버그 {'켜짐: 말풍선에 사용한 도구를 같이 보여 줄게요.' if self.debug else '꺼짐'}")
+            return
+        if cmd in SETTINGS_COMMANDS:   # wants_settings에서 먼저 처리되지만 안전하게 한 번 더
+            self.open_settings()
+            return
+
+        result = handle_command(self.core, text, APP_HELP)
+        self.window.set_emotion(self.core.state.emotion())   # /energy 등으로 상태가 바뀌었을 수 있음
+        if needs_dialog(result):
+            self._show_dialog(cmd, result)
+            self.window.show_notice(f"{cmd} 결과를 창으로 띄워 뒀어요.")
+        else:
+            self.window.show_notice(result)
+
+    def _show_dialog(self, title: str, text: str) -> None:
+        box = QMessageBox(QMessageBox.Icon.NoIcon, f"방부 {title}", text, QMessageBox.StandardButton.Ok, self.window)
+        box.setModal(False)
+        box.finished.connect(lambda _=None, b=box: self._dialogs.remove(b) if b in self._dialogs else None)
+        self._dialogs.append(box)
+        box.show()
+
+    @Slot(str)
+    def _ask_approval(self, message: str) -> None:
+        answer = QMessageBox.question(self.window, "방부가 허락을 구해요", f"{message}\n\n해도 될까요?")
+        self.bridge.answer(answer == QMessageBox.StandardButton.Yes)
+
+    # ── 트레이 / 메뉴 ─────────────────────────────────────
+    def _menu_actions(self):
+        dnd = getattr(self, "notices", None) and self.notices.do_not_disturb
+        return [
+            ("말 걸기", self.window.open_input),
+            ("보이기 / 숨기기", self._toggle_window),
+            ("상태 보기", self._show_state),
+            ("설정", lambda: self.open_settings()),
+            ("방해 금지 끄기" if dnd else "방해 금지 켜기", self._toggle_dnd),
+            ("-", None),
+            ("종료", self.quit),
+        ]
+
+    def _tray_icon(self) -> QIcon:
+        path = find_character_image("neutral")
+        return QIcon(load_pixmap(path, 64)) if path else QIcon()
+
+    def _on_tray_activated(self, reason) -> None:
+        # 트레이 아이콘을 왼쪽 클릭하면 보이기/숨기기
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self._toggle_window()
+
+    def _toggle_window(self) -> None:
+        if self.window.isVisible():
+            self.window.hide()
+        else:
+            self.window.show()
+            self.window.raise_()
+
+    def _show_state(self) -> None:
+        if self.window.busy:   # 작업자 스레드가 상태를 바꾸는 중이면 건드리지 않음
+            self.window.show_notice("지금 생각하는 중이라 잠시 뒤에 다시 봐 주세요.")
+            return
+        self.core.state.tick()
+        self.window.show()
+        self.window.set_emotion(self.core.state.emotion())
+        self.window.show_notice(self.core.state.to_prompt())
+
+    # ── 능동 트리거 ───────────────────────────────────────
+    @Slot()
+    def _check_notices(self) -> None:
+        # 대답을 만드는 중이거나 게임·영상 같은 전체 화면 앱을 쓰는 중이면 다음으로 미룸
+        busy = self.window.busy or is_fullscreen_app_active()
+        for notice in self.notices.poll(busy=busy):
+            self._deliver(notice)
+
+    def _current_state(self):
+        """트리거가 볼 지금 상태 (흐른 시간을 반영해서)."""
+        self.core.state.tick()
+        return self.core.state
+
+    def _deliver(self, notice: Notice) -> None:
+        text = notice.text
+        if notice.action == "open_settings:API 키":
+            text += " ('API 키 바꿔줘'라고 하면 설정 창을 열어 드릴게요.)"
+        if notice.action == f"open_settings:{TAB_SECURITY}" and notice.priority == "urgent":
+            self.tray.showMessage(self.core.profile.name, text)   # 보안 긴급 알림은 트레이에도 남김
+        if not self.window.isVisible():
+            if notice.priority == "urgent":
+                self.window.show()        # 긴급하면 숨어 있다가도 나옴
+            else:
+                self.tray.showMessage(self.core.profile.name, text)   # 아니면 트레이 알림만
+                return
+        self._say(text, notice.emotion)
+
+    def _save_cleanup(self, cleanup) -> None:
+        self.settings.cleanup = cleanup
+        try:
+            self.settings.save()
+        except (ValueError, OSError):
+            pass   # 설정 파일이 깨져 있으면 기록만 못 함 (정리는 이미 끝남)
+
+    @Slot()
+    def _maybe_cleanup(self) -> None:
+        # 게임 중이면 디스크를 건드리지 않게 다음으로 미룸
+        if not is_fullscreen_app_active():
+            self.cleaner.run_if_due()
+
+    def _toggle_dnd(self) -> None:
+        on = not self.notices.do_not_disturb
+        self.notices.set_do_not_disturb(on)
+        self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))
+        if on:
+            self._say("방해 금지 모드예요. 급한 일만 말할게요.", "sleepy")
+        else:
+            self._say("방해 금지 모드를 껐어요. 알려 드릴 게 생기면 말할게요!", "happy")
+
+    def quit(self) -> None:
+        self.notice_timer.stop()
+        self.cleanup_timer.stop()
+        self.scan_loop.stop()
+        self.indexer.stop()
+        self.core.save()
+        self.tray.hide()
+        self.worker_thread.quit()
+        self.worker_thread.wait(3000)
+        self.app.quit()
+
+
+def main() -> None:
+    load_dotenv()   # 예전 방식(.env의 키)도 계속 지원
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)   # 창을 숨겨도 트레이에서 계속 실행
+
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        QMessageBox.critical(None, "방부", "시스템 트레이를 사용할 수 없어요.")
+        sys.exit(1)
+
+    try:
+        bangboo = BangbooApp(app)
+    except Exception as e:
+        QMessageBox.critical(None, "방부", f"방부를 깨우지 못했어요.\n\n{type(e).__name__}: {e}")
+        sys.exit(1)
+
+    app.aboutToQuit.connect(bangboo.core.save)
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

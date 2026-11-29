@@ -55,6 +55,15 @@ class ToolRegistry:
             raise ValueError(f"이미 등록된 도구: {tool.name}")
         self._tools[tool.name] = tool
 
+    def unregister(self, name: str) -> None:
+        """도구를 뺀다 (설정 창에서 앱 목록을 바꿨을 때 앱 실행 도구를 새로 만들기 위해)."""
+        self._tools.pop(name, None)
+
+    def replace(self, name: str, tool: Tool | None) -> None:
+        """같은 이름의 도구를 새 것으로 바꾼다. tool이 None이면 빼기만 한다."""
+        self.unregister(name)
+        self.register(tool)
+
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
