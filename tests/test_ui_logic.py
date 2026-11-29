@@ -44,7 +44,7 @@ def test_prefs_roundtrip_and_broken_file(tmp_path):
     path = tmp_path / "ui.json"
     UiPrefs(x=10, y=20).save(path)
     assert UiPrefs.load(path) == UiPrefs(x=10, y=20)
-    path.write_text("{깨진 파일")
+    path.write_bytes("{깨진 파일".encode("cp949"))
     assert UiPrefs.load(path) == UiPrefs()
     assert UiPrefs.load(tmp_path / "none.json") == UiPrefs()
 

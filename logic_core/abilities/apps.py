@@ -156,7 +156,7 @@ def list_start_menu_apps(runner: Callable[[list[str]], str] | None = None) -> li
     if runner is None:
         def runner(cmd: list[str]) -> str:
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)   # 검은 창이 깜빡이지 않게
-            done = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=flags)
+            done = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=20, creationflags=flags)
             return done.stdout.decode("utf-8", errors="replace")
 
     try:

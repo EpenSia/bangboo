@@ -31,6 +31,7 @@ class GeneralSettings:
     quiet_start: str = "23:00"
     quiet_end: str = "08:00"
     daily_limit: int = 5
+    check_updates: bool = True      # 하루 한 번 새 버전 확인 (GitHub Releases)
 
     @classmethod
     def from_dict(cls, data: dict | None) -> GeneralSettings:
@@ -49,6 +50,7 @@ class GeneralSettings:
             quiet_start=hhmm(data.get("quiet_start", d.quiet_start), d.quiet_start),
             quiet_end=hhmm(data.get("quiet_end", d.quiet_end), d.quiet_end),
             daily_limit=max(0, int(data.get("daily_limit", d.daily_limit))),
+            check_updates=bool(data.get("check_updates", True)),
         )
 
     def to_dict(self) -> dict:
@@ -98,7 +100,7 @@ class Settings:
         if self.path.exists():
             try:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError as e:
+            except ValueError as e:   # 형식이 깨졌거나 UTF-8이 아님(메모장 ANSI 저장 등)
                 # 직접 고친 파일이 깨져 있으면 덮어쓰지 않음 (앱 경로 등을 잃지 않게)
                 raise ValueError(f"{self.path} 파일 형식이 깨져 있어서 저장하지 않았어요. 파일을 확인해 주세요. ({e})") from e
         data.update({

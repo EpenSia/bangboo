@@ -128,7 +128,7 @@ def test_broken_trigger_does_not_stop_others(tmp_path):
 
 def test_broken_state_file(tmp_path):
     path = tmp_path / "x.json"
-    path.write_text("{깨짐")
+    path.write_bytes("{깨짐".encode("cp949"))
     assert NoticeManager([], path).do_not_disturb is False
 
 

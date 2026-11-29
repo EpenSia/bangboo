@@ -165,6 +165,15 @@ def test_settings_save_refuses_to_overwrite_broken_file(tmp_path):
     assert path.read_text(encoding="utf-8") == "{깨진 json"
 
 
+def test_settings_save_refuses_non_utf8_file(tmp_path):
+    path = tmp_path / "settings.json"
+    s = Settings.load(path)
+    path.write_bytes('{"메모": "ANSI로 저장"}'.encode("cp949"))      # 메모장에서 ANSI로 저장한 경우
+    with pytest.raises(ValueError):
+        s.save()
+    assert path.read_bytes() == '{"메모": "ANSI로 저장"}'.encode("cp949")
+
+
 def test_settings_without_character_uses_default(tmp_path):
     path = tmp_path / "settings.json"
     path.write_text('{"apps": {}}', encoding="utf-8")

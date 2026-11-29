@@ -9,6 +9,7 @@ from logic_core.security.defender import (
     DefenderStatus, DefenderStatusCache, DefenderTrigger, parse_status,
 )
 from logic_core.triggers import NoticeManager
+from tests.fakes import offline_probes
 
 NOW = datetime(2026, 12, 1, 10, 0)
 
@@ -97,7 +98,7 @@ def test_report_includes_defender(tmp_path):
     from logic_core.security.assistant import make_security_report_tool
     from logic_core.security.probes import Probes
     from logic_core.security.scanner import SecurityScanner
-    scanner = SecurityScanner(tmp_path, Probes(run_entries=lambda: {}, startup_folders=lambda: []))
+    scanner = SecurityScanner(tmp_path, offline_probes())
     scanner.enable([str(tmp_path)])
     cache = DefenderStatusCache(lambda: None)
     cache.status = DefenderStatus(False, "Normal")

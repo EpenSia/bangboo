@@ -53,6 +53,7 @@ def setup_logging(log_dir: str | Path = "data/logs", level: int = logging.INFO, 
 
     def excepthook(exc_type, exc, tb):   # 잡지 못한 오류도 로그에 남김
         logger.critical("처리하지 못한 오류", exc_info=(exc_type, exc, tb))
-        sys.__excepthook__(exc_type, exc, tb)
+        if sys.__stderr__ is not None:   # .exe(창 모드)에는 콘솔이 없음
+            sys.__excepthook__(exc_type, exc, tb)
     sys.excepthook = excepthook
     return path

@@ -19,7 +19,6 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
-from desktop.autostart import app_base_dir
 from desktop.character import CharacterWindow, load_pixmap
 from desktop.fullscreen import idle_seconds, is_fullscreen_app_active
 from desktop.appearance import AppearanceStore
@@ -40,6 +39,7 @@ from logic_core.core import AnthropicLLM, LogicCore, summarize_tools
 from logic_core.errors import describe_error
 from logic_core.keystore import KeyStore, resolve_api_key
 from logic_core.logs import get_logger, setup_logging
+from logic_core.paths import own_paths, prepare_user_dir
 from logic_core.persona import CharacterProfile, make_example
 from logic_core.settings import Settings
 from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
@@ -53,7 +53,9 @@ from logic_core.security.assistant import SecurityTrigger, register_security_too
 from logic_core.security.defender import DefenderStatusCache, DefenderTrigger
 from logic_core.security.scanner import ScanLoop, SecurityScanner
 from logic_core.triggers import KeyExpiryTrigger, Notice, NoticeManager
+from logic_core.updates import UpdateChecker, UpdateTrigger
 from logic_core.usage import DEFAULT_MODEL, BudgetTrigger, UsageTracker, make_usage_tool, over_budget
+from logic_core.version import __version__
 
 log = get_logger("app")
 from logic_core.speech import make_speech
@@ -106,7 +108,7 @@ class BangbooApp(QObject):
         self.bridge = ApprovalBridge()
         self.store = KeyStore()
         self.appearance = AppearanceStore()
-        self.scanner = SecurityScanner()          # 보안 감시 (설정 창 '보안' 탭에서 켜야 동작)
+        self.scanner = SecurityScanner(own_paths=own_paths())   # 보안 감시 (설정 창 '보안' 탭에서 켜야 동작)
         self.scan_loop = ScanLoop(self.scanner)
         self.defender = DefenderStatusCache()     # Defender 실시간 보호 상태 (배경에서 30분마다)
         self.settings_dialog: SettingsDialog | None = None
@@ -149,7 +151,7 @@ class BangbooApp(QObject):
 
         # ── 트레이 ──
         self.tray = QSystemTrayIcon(self._tray_icon(), self.app)
-        self.tray.setToolTip(self.core.profile.name)
+        self.tray.setToolTip(f"{self.core.profile.name} (v{__version__})")
         self.tray_menu = self.window.build_menu(self._menu_actions())
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
@@ -172,6 +174,7 @@ class BangbooApp(QObject):
             CleanupReportTrigger(lambda: self.settings.cleanup),   # 자동 청소 결과
             BudgetTrigger(self.usage, lambda: self.settings.general.budget_usd,
                           lambda: self.settings.general.stop_over_budget),   # 월 예산 50·80·100%
+            UpdateTrigger(UpdateChecker(), lambda: self.settings.general.check_updates),   # 새 버전
         ], policy=self.settings.general.notice_policy())
         if self.scanner.state.enabled:
             self.scan_loop.start()
@@ -527,10 +530,11 @@ class BangbooApp(QObject):
 
 
 def main() -> None:
-    # 어디서 실행되든(자동 실행, 바로가기) 방부 폴더를 기준으로 data·assets·config를 찾게
-    os.chdir(app_base_dir())
+    # 어디서 실행되든(자동 실행, 바로가기) 사용자 폴더를 기준으로 data·config를 찾게
+    # (개발 중: 프로젝트 폴더 / .exe: %LOCALAPPDATA%\BangbooButler)
+    os.chdir(prepare_user_dir())
     log_path = setup_logging()
-    log.info("방부 시작 (로그: %s)", log_path)
+    log.info("방부 v%s 시작 (폴더: %s, 로그: %s)", __version__, Path.cwd(), log_path)
     load_dotenv()   # 예전 방식(.env의 키)도 계속 지원
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)   # 창을 숨겨도 트레이에서 계속 실행

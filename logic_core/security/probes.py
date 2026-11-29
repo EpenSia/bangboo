@@ -65,7 +65,7 @@ def read_signature(path: Path) -> Signature | None:
     try:
         done = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={**os.environ, "BANGBOO_TARGET": str(path)},   # 경로를 명령어에 끼워 넣지 않음 (특수문자 안전)
         )
         data = json.loads(done.stdout.decode("utf-8", errors="replace") or "{}")
@@ -143,7 +143,7 @@ def run_powershell_json(script: str, timeout: int = 60):
         done = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command",
              "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; " + script],
-            capture_output=True, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         text = done.stdout.decode("utf-8", errors="replace").strip()
         return json.loads(text) if text else []

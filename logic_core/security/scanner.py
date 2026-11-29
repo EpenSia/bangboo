@@ -97,8 +97,11 @@ def sha256_of(path: Path) -> str | None:
 
 
 class SecurityScanner:
-    def __init__(self, data_dir: str | Path = "data", probes: Probes | None = None):
+    def __init__(self, data_dir: str | Path = "data", probes: Probes | None = None,
+                 own_paths: list[Path] | None = None):
         self.data_dir = Path(data_dir)
+        # 방부 자신의 파일 (서명 없는 Bangboo.exe를 스스로 의심하지 않도록)
+        self.own_paths = [p.resolve() for p in (own_paths or [])]
         self.path = self.data_dir / "security.json"
         self.quarantine_dir = self.data_dir / "quarantine"
         self.probes = probes or Probes()
@@ -315,9 +318,18 @@ class SecurityScanner:
             autorun_key=autorun_key, pid=pid,
         )
 
+    def _is_own(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            return False
+        return any(resolved == own or own in resolved.parents for own in self.own_paths)
+
     def _check_file(self, path: Path, now: datetime, source: str, trusted: set[str], running: bool = False,
                     pid: int | None = None, cpu_percent: float | None = None,
                     require_suspicious: bool = False) -> Finding | None:
+        if self._is_own(path):
+            return None
         sha = sha256_of(path)
         if sha and sha in trusted:
             return None
@@ -335,7 +347,7 @@ class SecurityScanner:
     def _check_autorun(self, key: str, command: str, now: datetime, trusted: set[str],
                        kind: str = "자동 실행 항목", source: str = "autorun") -> Finding | None:
         target = resolve_target(command)
-        if target is None:
+        if target is None or self._is_own(target):
             return None
         sha = sha256_of(target) if target.is_file() else None
         if sha and sha in trusted:
@@ -442,7 +454,7 @@ class SecurityScanner:
         for p in sorted(self.quarantine_dir.glob("*.json")):
             try:
                 items.append(json.loads(p.read_text(encoding="utf-8")))
-            except (json.JSONDecodeError, OSError):
+            except (ValueError, OSError):
                 continue
         return items
 
@@ -453,7 +465,7 @@ class SecurityScanner:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return SecurityState(**{k: v for k, v in data.items() if k in SecurityState.__dataclass_fields__})
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
             return SecurityState()
 
     def _save(self) -> None:

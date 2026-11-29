@@ -188,7 +188,7 @@ def run_defender_scan(path: Path, runner: Runner | None = None) -> str:
             raise ToolError("Windows Defender를 찾을 수 없어요.")
 
         def runner(cmd: list[str]) -> int:
-            return subprocess.run(cmd, capture_output=True, timeout=300,
+            return subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=300,
                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).returncode
     if not Path(path).exists():
         raise ToolError("파일이 이미 없어요.")

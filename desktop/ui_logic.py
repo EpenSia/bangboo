@@ -14,7 +14,9 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-ASSET_DIR = Path("assets/character")     # 기본 그림 (Git에 올라감)
+from logic_core.paths import resource
+
+ASSET_DIR = resource("assets", "character")   # 기본 그림 (.exe에서는 묶인 리소스 폴더)
 CUSTOM_DIR = Path("data/appearance")     # 사용자가 고른 그림 (설정 창 '외형' 탭)
 # 같은 폴더에 같은 감정 그림이 여러 개면 앞쪽 확장자를 씀
 IMAGE_EXTS = (".gif", ".png", ".jpg", ".jpeg", ".svg")
@@ -74,7 +76,7 @@ class UiPrefs:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             return cls(x=data.get("x"), y=data.get("y"))
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             return cls()
 
     def save(self, path: str | Path) -> None:
@@ -261,7 +263,7 @@ class InputHistory:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return [str(x) for x in data][-self.max_items:] if isinstance(data, list) else []
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):
             return []
 
     def _save(self) -> None:

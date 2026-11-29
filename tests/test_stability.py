@@ -96,7 +96,7 @@ def test_tracker_accumulates_per_month_and_persists(tmp_path):
 
 
 def test_tracker_broken_file(tmp_path):
-    (tmp_path / "usage.json").write_text("{깨짐")
+    (tmp_path / "usage.json").write_bytes("{깨짐".encode("cp949"))
     assert UsageTracker(tmp_path / "usage.json").month() == {}
 
 

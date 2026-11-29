@@ -20,6 +20,7 @@ Office 길잡이처럼 화면 구석에 캐릭터로 떠 있으면서 날씨 확
 - [주요 기능](#주요-기능)
 - [설계 원칙](#설계-원칙)
 - [설치와 실행](#설치와-실행)
+- [.exe 빌드와 배포](#exe-빌드와-배포) (공유하기, 빌드 문제 해결)
 - [사용법](#사용법)
 - [설정 창](#설정-창)
 - [비용 (API 크레딧)](#비용-api-크레딧)
@@ -108,6 +109,8 @@ Office 길잡이처럼 화면 구석에 캐릭터로 떠 있으면서 날씨 확
 
 ## 설치와 실행
 
+> **그냥 쓰려면**: [Releases](https://github.com/EpenSia/bangboo/releases)에서 `BangbooButler-Setup-버전.exe`를 받아 설치하세요. Python이 필요 없고, 관리자 권한 없이 설치됩니다. 아래는 소스로 직접 돌리는 방법입니다.
+
 ### 요구 사항
 - **Windows 10/11** (상주 앱의 트레이, 보안 감시, 청소 등 Windows 기능 사용)
 - **Python 3.11 이상**
@@ -146,6 +149,74 @@ python -m logic_core.chat    # 터미널 버전
 |---|---|---|
 | `BANGBOO_MODEL` | 사용할 Claude 모델 (설정 창 '일반' 탭에서 고르면 그쪽이 우선) | `claude-sonnet-5-5` |
 | `ANTHROPIC_API_KEY` | 설정 창 대신 쓰는 키 (예전 방식) | — |
+
+## .exe 빌드와 배포
+
+### 빌드
+```powershell
+.\build.ps1                 # 테스트 → dist\Bangboo\Bangboo.exe
+.\build.ps1 -Installer      # + 설치 프로그램 dist\installer\BangbooButler-Setup-버전.exe
+```
+- 설치 프로그램을 만들려면 [Inno Setup 7](https://jrsoftware.org/isdl.php)(또는 6)이 필요합니다.
+- 버전은 `logic_core/version.py`의 `__version__` 하나만 고치면 .exe 속성, 설치 프로그램 이름, 업데이트 비교에 모두 반영됩니다.
+- 파일 하나짜리(onefile)가 아니라 **폴더 방식(onedir)** 입니다. 시작이 빠르고 백신 오탐이 적습니다.
+
+### 설치 프로그램이 하는 일
+- `%LOCALAPPDATA%\Programs\BangbooButler`에 설치 (관리자 권한 필요 없음), 시작 메뉴 바로가기, 바탕화면 바로가기(선택)
+- 제거할 때 프로그램과 '자동 실행' 등록은 지우고, **기억·설정은 남겨 둡니다** (다시 설치하면 그대로 이어짐)
+
+### 데이터 위치
+| 실행 방식 | 기억·설정·로그 위치 |
+|---|---|
+| 소스로 실행 (`python -m desktop`) | 프로젝트 폴더의 `data\`, `config\` (지금까지와 같음) |
+| .exe로 실행 | `%LOCALAPPDATA%\BangbooButler\data\`, `...\config\` |
+
+소스로 쓰던 방부의 기억을 .exe 버전으로 옮기려면, .exe를 **처음 켜기 전에**:
+```powershell
+$dst = "$env:LOCALAPPDATA\BangbooButler"
+New-Item -ItemType Directory -Force $dst | Out-Null
+Copy-Item -Recurse -Force data, config $dst
+```
+API 키는 Windows 자격 증명 관리자에 있어서 옮길 필요가 없습니다. 'Windows 시작 시 자동 실행'은 .exe 버전 설정 창에서 한 번 다시 체크해 주세요 (실행 경로가 바뀌기 때문).
+
+### 업데이트 알림
+하루 한 번 GitHub Releases의 최신 버전을 확인해서, 새 버전이 있으면 방부가 한 번 알려 줍니다. 보내는 정보는 없고, 자동으로 내려받거나 설치하지 않습니다. 설정 창 '일반' 탭에서 끌 수 있습니다.
+릴리스를 낼 때는 태그를 `v0.2.0`처럼 만들고 설치 프로그램을 첨부하면 됩니다.
+
+### 백신 오탐과 코드 서명
+서명 없는 PyInstaller 프로그램은 **SmartScreen 경고**("Windows의 PC 보호")가 뜨거나, 드물게 백신이 오탐할 수 있습니다.
+- 사용자: '추가 정보' → '실행'으로 실행할 수 있습니다.
+- 오탐이 나면 [Microsoft 제출 페이지](https://www.microsoft.com/wdsi/filesubmission)에 파일을 보내 오탐 신고를 할 수 있습니다.
+- 경고를 줄이려면 코드 서명 인증서가 필요합니다 (개인은 Azure Trusted Signing, 오픈소스는 SignPath Foundation 무료 프로그램 등). 인증서가 있으면:
+  ```powershell
+  .\build.ps1 -Installer -CertThumbprint <인증서 지문>
+  ```
+- 방부의 보안 감시는 방부 자신의 설치 폴더를 검사 대상에서 뺍니다 (서명이 없어도 스스로를 의심하지 않도록).
+
+### 다른 사람에게 공유하기
+| 방법 | 보낼 것 | 받는 사람 |
+|---|---|---|
+| **설치 프로그램 (권장)** | `dist\installer\BangbooButler-Setup-버전.exe` 파일 하나 | 실행해서 설치 → 시작 메뉴에서 실행 |
+| 폴더째 압축 | `dist\Bangboo` 폴더 **전체** (`Bangboo.exe` + `_internal`) | 압축 풀고 `Bangboo.exe` 실행 |
+
+```powershell
+# 폴더째 압축할 때
+Compress-Archive -Path dist\Bangboo -DestinationPath dist\Bangboo-0.1.0.zip -Force
+```
+- `Bangboo.exe` 하나만 보내면 실행되지 않습니다. 실행에 필요한 파일이 `_internal`에 들어 있습니다.
+- **API 키는 함께 가지 않습니다.** 키는 Windows 자격 증명 관리자에 있고, 빌드에는 `.env`와 `data\`(기억)가 들어가지 않습니다.
+- 받는 사람마다 **자기 Claude API 키**가 필요합니다 (처음 실행할 때 등록 창이 뜹니다). 내 키를 나눠 주면 사용 요금이 모두 내 크레딧에서 나갑니다.
+- Windows 10/11 64비트 전용입니다. 서명이 없어서 SmartScreen 경고가 뜹니다 ('추가 정보' → '실행').
+- GitHub Releases에 `v0.1.0` 같은 태그로 설치 프로그램을 올려 두면 링크만 공유하면 되고, 새 버전을 낼 때 방부가 업데이트를 알려 줍니다.
+
+### 빌드 문제 해결
+| 증상 | 원인과 해결 |
+|---|---|
+| `테스트가 실패해서 빌드를 멈췄어요` | 테스트를 먼저 고칩니다. 급하면 `-SkipTests` (권장하지 않음) |
+| `'cp949' codec can't decode` / `'utf-8' codec can't decode` | 파일을 인코딩 없이 읽음. 코드에서는 항상 `encoding="utf-8"`로 읽고 씁니다 |
+| PowerShell에서 한글 메시지가 깨짐 | `build.ps1`·`bangboo.iss`는 **UTF-8 (BOM 포함)** 으로 저장해야 합니다 |
+| `Inno Setup(7 또는 6)을 찾지 못했어요` | Inno Setup을 설치합니다. 기본 위치, PATH, 설치 정보(레지스트리) 순서로 찾습니다 |
+| .exe가 켜지자마자 꺼짐 | `%LOCALAPPDATA%\BangbooButler\data\logs\bangboo.log`와 `build\Bangboo\warn-Bangboo.txt`를 확인합니다 (대개 빠진 라이브러리) |
 
 ---
 
@@ -235,7 +306,7 @@ python -m logic_core.chat    # 터미널 버전
   config/settings.json
   ```
 
-### 데이터 위치 (`data/`)
+### 데이터 위치 (`data/`, .exe 버전은 `%LOCALAPPDATA%\BangbooButler\data\`)
 | 파일 | 내용 |
 |---|---|
 | `state.json` | 기분·에너지·친밀도 |
@@ -313,6 +384,10 @@ python -m pytest -q tests
 ```
 500개가 넘는 테스트가 **API 키·네트워크·Windows 없이** 돌아갑니다. LLM은 가짜 LLM으로, Windows 기능(서명 확인, 레지스트리, 프로세스, Defender 등)은 가짜 시스템으로 바꿔 끼워 검사합니다.
 
+- Windows 기능을 가짜로 바꿀 때는 `tests/fakes.py`의 `offline_probes()`로 시작합니다. 모든 기능이 '없음'으로 시작해서, 하나를 빠뜨려도 실제 PC를 읽지 않습니다.
+- 테스트 중에는 실제 명령(PowerShell, 프로그램 실행·종료 등) 실행이 막혀 있습니다 (`tests/conftest.py`). 꼭 필요하면 `@pytest.mark.real_commands`를 붙입니다.
+- 깨진 파일 테스트는 메모장 ANSI 저장(cp949)처럼 **UTF-8이 아닌 파일**도 다룹니다. Windows와 Linux에서 같은 결과가 나와야 합니다.
+
 ---
 
 ## 한계
@@ -339,7 +414,7 @@ python -m pytest -q tests
 
 ### 다음 로드맵
 1. [x] **안정성 묶음**: 로그 파일, 중복 실행 방지, Windows 시작 시 자동 실행, 모델 선택, 사용량·예산 알림, 프롬프트 캐싱, 알림 규칙(조용한 시간·하루 횟수) 설정
-2. [ ] **.exe로 만들기**: 설치 프로그램, 코드 서명, 업데이트 알림
+2. [x] **.exe로 만들기**: 설치 프로그램, 코드 서명, 업데이트 알림
 3. [ ] **일정·알림**: "30분 뒤에 알려줘", "매일 9시에 스트레칭 알려줘"
 4. [ ] **TTS**: 말소리를 실제 목소리로
 5. [ ] **음성 명령**: 목소리로 말 걸기 (로컬 Whisper 또는 API)

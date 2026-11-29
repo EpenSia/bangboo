@@ -108,7 +108,7 @@ class UsageTracker:
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else {}
-        except (json.JSONDecodeError, OSError):
+        except (ValueError, OSError):   # 형식이 깨졌거나 UTF-8이 아님
             return {}
 
     def _save(self) -> None:

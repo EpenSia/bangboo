@@ -16,6 +16,7 @@ from logic_core.security.rules import (
 )
 from logic_core.security.scanner import ScanLoop, SecurityScanner
 from logic_core.tools import ToolError, ToolRegistry
+from tests.fakes import offline_probes
 from logic_core.triggers import NoticeManager
 
 NOW = datetime(2026, 12, 1, 10, 0)
@@ -85,10 +86,8 @@ class FakeSystem:
         self.runs: dict[str, str] = {}
 
     def probes(self, startup: Path | None = None) -> Probes:
-        return Probes(
-            web_origin=lambda p: None,
+        return offline_probes(                          # 프로세스·예약 작업·서비스는 '없음' (실제 PC를 읽지 않게)
             signature=lambda p: self.signatures.get(p.name, Signature("NotSigned")),
-            hidden=lambda p: False,
             run_entries=lambda: dict(self.runs),
             startup_folders=lambda: [startup] if startup else [],
         )

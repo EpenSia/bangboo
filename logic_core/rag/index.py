@@ -221,7 +221,7 @@ class DocumentIndex:
             data = json.loads(self.path.read_text(encoding="utf-8"))
             self.files = data.get("files", {})
             self.status = IndexStatus(**data.get("status", {}))
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):
             self.files, self.status = {}, IndexStatus()
         self._rebuild()
 

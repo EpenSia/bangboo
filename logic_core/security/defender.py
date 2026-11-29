@@ -55,7 +55,7 @@ def read_defender_status() -> DefenderStatus | None:
     try:
         done = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return parse_status(done.stdout.decode("utf-8", errors="replace"))
     except (OSError, subprocess.SubprocessError):

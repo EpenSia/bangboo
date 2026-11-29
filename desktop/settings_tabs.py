@@ -39,6 +39,7 @@ from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
+from logic_core.version import __version__
 
 PREVIEW_LINES = [("안녕하세요!", "happy"), ("오늘 일정이 세 개 남았어요!", "excited"),
                  ("오래 기다렸어요...", "sad"), ("방금 뭐라고 했어요?", "confused")]
@@ -1403,6 +1404,9 @@ class GeneralTab(QWidget):
 
         logs = QPushButton("로그 폴더 열기")
         logs.clicked.connect(self._open_logs)
+        self.check_updates = QCheckBox("하루 한 번 새 버전 확인 (GitHub Releases, 보내는 정보 없음)")
+        version = QLabel(f"방부 집사 v{__version__}")
+        version.setStyleSheet("color:#7a8a89")
 
         form = QFormLayout()
         form.addRow("", self.autostart)
@@ -1415,17 +1419,23 @@ class GeneralTab(QWidget):
         form.addRow("", usage_note)
         form.addRow("조용한 시간", quiet_row)
         form.addRow("하루 알림 수", self.daily_limit)
+        form.addRow("업데이트", self.check_updates)
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addStretch()
-        layout.addWidget(logs, alignment=Qt.AlignmentFlag.AlignLeft)
+        bottom = QHBoxLayout()
+        bottom.addWidget(logs)
+        bottom.addStretch()
+        bottom.addWidget(version)
+        layout.addLayout(bottom)
 
         self._fill()
         for combo in (self.model_chat, self.model_docs):
             combo.activated.connect(self._save)
         self.budget.editingFinished.connect(self._save)
         self.stop_over.toggled.connect(self._save)
+        self.check_updates.toggled.connect(self._save)
         for t in (self.quiet_start, self.quiet_end):
             t.editingFinished.connect(self._save)
         self.daily_limit.editingFinished.connect(self._save)
@@ -1449,6 +1459,9 @@ class GeneralTab(QWidget):
         self.quiet_start.setTime(QTime.fromString(g.quiet_start, "HH:mm"))
         self.quiet_end.setTime(QTime.fromString(g.quiet_end, "HH:mm"))
         self.daily_limit.setValue(g.daily_limit)
+        self.check_updates.blockSignals(True)
+        self.check_updates.setChecked(g.check_updates)
+        self.check_updates.blockSignals(False)
         self._refresh_usage()
 
     def _refresh_usage(self) -> None:
@@ -1470,6 +1483,7 @@ class GeneralTab(QWidget):
         g.quiet_start = self.quiet_start.time().toString("HH:mm")
         g.quiet_end = self.quiet_end.time().toString("HH:mm")
         g.daily_limit = self.daily_limit.value()
+        g.check_updates = self.check_updates.isChecked()
         if g.to_dict() == previous:
             return
         try:
@@ -1493,7 +1507,7 @@ class GeneralTab(QWidget):
             self.autostart.blockSignals(False)
 
     def _open_logs(self) -> None:
-        folder = Path("data/logs")
+        folder = Path("data/logs")   # 사용자 폴더 기준 (.exe: %LOCALAPPDATA%\BangbooButler\data\logs)
         folder.mkdir(parents=True, exist_ok=True)
         try:
             default_opener(folder.resolve())

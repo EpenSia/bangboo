@@ -93,7 +93,7 @@ def test_days_left():
 
 
 def test_broken_info_file(tmp_path):
-    (tmp_path / "key_info.json").write_text("{깨짐")
+    (tmp_path / "key_info.json").write_bytes("{깨짐".encode("cp949"))   # 깨진 + UTF-8 아님(메모장 ANSI)
     assert make_store(tmp_path).info() == KeyInfo()
 
 

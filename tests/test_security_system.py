@@ -7,8 +7,10 @@ import pytest
 
 from logic_core.security.assistant import make_terminate_tool, notice_for
 from logic_core.security.probes import ProcInfo, Probes, Signature
+from logic_core.security import scanner as scanner_mod
 from logic_core.security.scanner import SecurityScanner, resolve_target
 from logic_core.tools import ToolRegistry
+from tests.fakes import offline_probes
 
 T0 = datetime(2026, 12, 1, 14, 0)
 
@@ -23,12 +25,8 @@ class FakeSystem:
         self.killed: list[int] = []
 
     def probes(self) -> Probes:
-        return Probes(
-            web_origin=lambda p: None,
+        return offline_probes(
             signature=lambda p: Signature("Valid", "CN=Good") if p.name in self.signed else Signature("NotSigned"),
-            hidden=lambda p: False,
-            run_entries=lambda: {},
-            startup_folders=lambda: [],
             scheduled_tasks=lambda: None if self.tasks is None else dict(self.tasks),
             services=lambda: None if self.services is None else dict(self.services),
             processes=lambda: list(self.procs),
@@ -39,7 +37,13 @@ class FakeSystem:
 
 
 @pytest.fixture
-def env(tmp_path):
+def env(tmp_path, monkeypatch):
+    # Windows에서는 tmp_path 자체가 ...\AppData\Local\Temp 아래라서 모든 파일이 '수상한 위치'로 보임.
+    # 테스트 안의 가짜 경로(tmp_path 아래 부분)만 보고 판단하게 한다.
+    real = scanner_mod.in_risky_place
+    monkeypatch.setattr(scanner_mod, "in_risky_place",
+                        lambda p: real(Path("C:/") / Path(p).relative_to(tmp_path))
+                        if Path(p).is_relative_to(tmp_path) else real(p))
     system = FakeSystem()
     scanner = SecurityScanner(tmp_path / "data", system.probes())
     scanner.enable([])

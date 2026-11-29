@@ -105,7 +105,7 @@ class KeyStore:
             return KeyInfo()
         try:
             return KeyInfo(**json.loads(self.info_path.read_text(encoding="utf-8")))
-        except (json.JSONDecodeError, TypeError):
+        except (ValueError, TypeError):   # 형식이 깨졌거나 UTF-8이 아님
             return KeyInfo()
 
     def _write_info(self, info: KeyInfo) -> None:
