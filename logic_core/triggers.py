@@ -19,6 +19,7 @@ from datetime import datetime, time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from logic_core.logs import get_logger
 from logic_core.keystore import KeyInfo
 
 PRIORITY_ORDER = {"urgent": 0, "warn": 1, "info": 2}
@@ -135,6 +136,7 @@ class NoticeManager:
             try:
                 pending += trigger.check(now)
             except Exception:
+                get_logger("triggers").exception("트리거 확인 실패: %s", type(trigger).__name__)
                 continue   # 트리거 하나가 고장 나도 다른 알림은 계속
         fired = set(self.state.fired)
         pending = sorted((n for n in pending if n.id not in fired), key=lambda n: PRIORITY_ORDER.get(n.priority, 9))

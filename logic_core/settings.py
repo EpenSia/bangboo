@@ -8,15 +8,54 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import time
 from pathlib import Path
 
 from logic_core.abilities.cleanup import CleanupSettings
 from logic_core.abilities.web import DEFAULT_BOOKMARKS
 from logic_core.rag.assistant import RagSettings
+from logic_core.triggers import NoticePolicy
 from logic_core.persona import CharacterProfile
 
 DEFAULT_LOCATION = {"name": "서울", "latitude": 37.5665, "longitude": 126.9780}
+
+
+@dataclass
+class GeneralSettings:
+    """설정 창 '일반' 탭: 모델, 예산, 알림 규칙."""
+    model_chat: str = ""            # 비우면 BANGBOO_MODEL 환경변수 → Sonnet 5.5
+    model_docs: str = ""            # 비우면 대화 모델과 같음
+    budget_usd: float = 0.0         # 월 예산 (0 = 끔)
+    stop_over_budget: bool = False  # 예산을 넘으면 대화 쉬기
+    quiet_start: str = "23:00"
+    quiet_end: str = "08:00"
+    daily_limit: int = 5
+
+    @classmethod
+    def from_dict(cls, data: dict | None) -> GeneralSettings:
+        data, d = data or {}, cls()
+        def hhmm(value, default):
+            try:
+                time.fromisoformat(str(value))
+                return str(value)
+            except ValueError:
+                return default
+        return cls(
+            model_chat=str(data.get("model_chat") or ""),
+            model_docs=str(data.get("model_docs") or ""),
+            budget_usd=max(0.0, float(data.get("budget_usd") or 0)),
+            stop_over_budget=bool(data.get("stop_over_budget", False)),
+            quiet_start=hhmm(data.get("quiet_start", d.quiet_start), d.quiet_start),
+            quiet_end=hhmm(data.get("quiet_end", d.quiet_end), d.quiet_end),
+            daily_limit=max(0, int(data.get("daily_limit", d.daily_limit))),
+        )
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def notice_policy(self) -> NoticePolicy:
+        return NoticePolicy(time.fromisoformat(self.quiet_start), time.fromisoformat(self.quiet_end), self.daily_limit)
 
 
 @dataclass
@@ -31,6 +70,7 @@ class Settings:
     documents_dir: str = ""    # 문서를 저장할 폴더. 비우면 문서\방부 문서
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)   # 임시 파일 자동 정리
     rag: RagSettings = field(default_factory=RagSettings)                # 문서 검색 (등록한 폴더)
+    general: GeneralSettings = field(default_factory=GeneralSettings)    # 모델·예산·알림 규칙
     path: Path = Path("config/settings.json")   # 저장할 위치 (파일 내용에는 안 들어감)
 
     @classmethod
@@ -48,6 +88,7 @@ class Settings:
             documents_dir=str(data.get("documents_dir") or ""),
             cleanup=CleanupSettings.from_dict(data.get("cleanup")),
             rag=RagSettings.from_dict(data.get("rag")),
+            general=GeneralSettings.from_dict(data.get("general")),
             path=path,
         )
 
@@ -63,7 +104,7 @@ class Settings:
         data.update({
             "location": self.location, "apps": self.apps, "character": self.character.to_dict(),
             "bookmarks": self.bookmarks, "browser": self.browser, "documents_dir": self.documents_dir,
-            "cleanup": self.cleanup.to_dict(), "rag": self.rag.to_dict(),
+            "cleanup": self.cleanup.to_dict(), "rag": self.rag.to_dict(), "general": self.general.to_dict(),
         })
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

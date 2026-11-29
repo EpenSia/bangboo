@@ -20,6 +20,8 @@ from logic_core.commands import handle_command, is_command
 from logic_core.core import AnthropicLLM, LogicCore
 from logic_core.errors import describe_error
 from logic_core.keystore import KeyStore, resolve_api_key
+from logic_core.logs import setup_logging
+from logic_core.usage import UsageTracker, make_usage_tool, over_budget
 from logic_core.persona import with_subject_josa
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
 from logic_core.rag.index import DocumentIndex
@@ -60,7 +62,7 @@ def ask_approval(message: str) -> bool:
 
 
 # 터미널에서만 쓰는 명령 (공통 명령은 logic_core/commands.py)
-CLI_HELP = [("/debug", "디버그 정보 켜기·끄기"), ("/quit", "종료")]
+CLI_HELP = [("/usage", "이번 달 API 사용량·예상 비용"), ("/debug", "디버그 정보 켜기·끄기"), ("/quit", "종료")]
 
 
 def notify(message: str) -> None:
@@ -69,7 +71,9 @@ def notify(message: str) -> None:
 
 def main() -> None:
     load_dotenv()
+    setup_logging()
     settings = Settings.load()
+    usage = UsageTracker()
     tools = build_tools(settings, writer=llm_writer(lambda: core.llm))   # core는 아래에서 만들어짐
     # 문서 검색 (설정 창에서 켜고 폴더를 등록했을 때만). 방부 자신의 data 폴더는 읽지 않음
     doc_index = DocumentIndex()
@@ -77,8 +81,11 @@ def main() -> None:
     register_rag_tools(tools, doc_index, lambda: settings.rag)
     if settings.rag.enabled:
         indexer.start()
+    tools.register(make_usage_tool(usage, lambda: settings.general.budget_usd))
     key, _source = resolve_api_key(KeyStore())   # 자격 증명 관리자 → .env 순서
-    core = LogicCore(AnthropicLLM(api_key=key), tools=tools, approver=ask_approval, notifier=notify,
+    llm = AnthropicLLM(api_key=key, model=settings.general.model_chat or None,
+                       doc_model=settings.general.model_docs or None, on_usage=usage.record)
+    core = LogicCore(llm, tools=tools, approver=ask_approval, notifier=notify,
                      profile=settings.character)
     name = settings.character.name
     debug = False
@@ -97,10 +104,16 @@ def main() -> None:
             debug = not debug
             print(f"디버그 {'켜짐' if debug else '꺼짐'}\n")
             continue
+        if text == "/usage":
+            print(usage.summary(), "\n")
+            continue
         if is_command(text):
             print(handle_command(core, text, CLI_HELP), "\n")
             continue
 
+        if settings.general.stop_over_budget and over_budget(usage, settings.general.budget_usd):
+            print(f"{name} > 이번 달 예산을 다 써서 쉬고 있어요. 설정 창 '일반' 탭에서 예산을 바꿀 수 있어요.\n")
+            continue
         try:
             reply = core.talk(text)
         except Exception as e:   # API 오류가 나도 터미널 방부가 꺼지지 않게

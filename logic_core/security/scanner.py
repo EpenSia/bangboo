@@ -19,6 +19,7 @@ import shutil as _shutil
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from logic_core.logs import get_logger
 from logic_core.security.probes import ProcInfo, Probes, default_watch_folders
 from logic_core.security.rules import (
     Assessment, FileFacts, assess, command_target, in_risky_place, is_candidate,
@@ -493,6 +494,6 @@ class ScanLoop:
             try:
                 self.scanner.scan()
             except Exception:
-                pass   # 스캔 한 번이 실패해도 감시는 계속
+                get_logger("security").exception("보안 검사 실패")   # 한 번 실패해도 감시는 계속
             self._wake.wait(self.interval)
             self._wake.clear()

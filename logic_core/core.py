@@ -25,6 +25,7 @@ from logic_core.persona import CharacterProfile, build_persona
 from logic_core.speech import EMOTION_STYLE, make_speech
 from logic_core.state import EVENT_EFFECTS, BangbooState
 from logic_core.tools import ToolRegistry
+from logic_core.usage import DEFAULT_MODEL, usage_from_response
 
 # LLM이 고를 수 있는 '주인 행동' 이벤트 (task_done/task_fail은 도구 결과로 코드가 반영)
 USER_EVENTS = ["chat", "praise", "scold", "snack", "charge"]
@@ -81,24 +82,55 @@ class LLM(Protocol):
     ) -> LLMResponse: ...
 
 
-class AnthropicLLM:
-    """Anthropic API로 LLM을 호출한다. 모델은 BANGBOO_MODEL 환경변수로 바꿀 수 있다."""
+# 시스템 프롬프트에서 '잘 안 바뀌는 앞부분'과 '매번 바뀌는 뒷부분'의 경계.
+# 앞부분(캐릭터·규칙)은 프롬프트 캐싱으로 재사용해 입력 비용을 줄인다.
+CACHE_MARK = "\n\n──── 지금 상황 ────\n\n"
 
-    def __init__(self, model: str | None = None, max_tokens: int = 800, api_key: str | None = None):
+
+def system_blocks(system: str) -> list[dict] | str:
+    """CACHE_MARK 앞부분에 캐시 표시를 붙인 시스템 블록 목록. 경계가 없으면 그대로."""
+    if CACHE_MARK not in system:
+        return system
+    static, dynamic = system.split(CACHE_MARK, 1)
+    return [
+        {"type": "text", "text": static, "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "[지금 상황]\n" + dynamic},
+    ]
+
+
+class AnthropicLLM:
+    """Anthropic API로 LLM을 호출한다.
+
+    모델: 설정 창 '일반' 탭 → 없으면 BANGBOO_MODEL 환경변수 → 없으면 Sonnet 5.5
+    on_usage: 호출할 때마다 (모델, Usage)를 넘겨 사용량을 쌓는다."""
+
+    def __init__(self, model: str | None = None, max_tokens: int = 800, api_key: str | None = None,
+                 doc_model: str | None = None, on_usage: Callable | None = None):
         import anthropic  # 테스트에서는 필요 없도록 여기서 import
 
         # api_key를 주면 그 키를, 없으면 ANTHROPIC_API_KEY 환경변수(.env)를 사용
         self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
-        self.model = model or os.getenv("BANGBOO_MODEL", "claude-sonnet-5-5")
+        self.model = model or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
+        self.doc_model = doc_model or self.model
         self.max_tokens = max_tokens
+        self.on_usage = on_usage
+
+    def _record(self, model: str, resp) -> None:
+        if self.on_usage and getattr(resp, "usage", None) is not None:
+            try:
+                self.on_usage(model, usage_from_response(resp.usage))
+            except Exception:
+                pass   # 사용량 기록 실패가 대화를 막지 않게
 
     def chat(self, system, messages, tools, allow_tools=True) -> LLMResponse:
-        kwargs = {"model": self.model, "max_tokens": self.max_tokens, "system": system, "messages": messages}
+        kwargs = {"model": self.model, "max_tokens": self.max_tokens, "system": system_blocks(system),
+                  "messages": messages}
         if tools:
             kwargs["tools"] = tools
             if not allow_tools:   # 도구 횟수를 다 쓰면 반드시 말로 답하게 함
                 kwargs["tool_choice"] = {"type": "none"}
         resp = self.client.messages.create(**kwargs)
+        self._record(self.model, resp)
 
         texts, calls, content = [], [], []
         for block in resp.content:
@@ -113,9 +145,10 @@ class AnthropicLLM:
     def write(self, system: str, prompt: str, max_tokens: int = 4000) -> str:
         """대화와 별개로 긴 글(문서)을 쓴다. 대화용 답변 길이 제한보다 길게 쓸 수 있다."""
         resp = self.client.messages.create(
-            model=self.model, max_tokens=max_tokens, system=system,
+            model=self.doc_model, max_tokens=max_tokens, system=system,
             messages=[{"role": "user", "content": prompt}],
         )
+        self._record(self.doc_model, resp)
         return "".join(block.text for block in resp.content if block.type == "text")
 
 
@@ -196,14 +229,14 @@ class LogicCore:
         self.state.wake(now)
 
     def build_system_prompt(self, user_text: str, now: datetime) -> str:
-        return "\n\n".join([
-            build_persona(self.profile),
+        # 앞부분(캐릭터·규칙)은 잘 안 바뀌어서 캐시로 재사용, 뒷부분(시각·상태·기억)은 매번 새로
+        static = "\n\n".join([build_persona(self.profile), TOOL_RULES, OUTPUT_RULES])
+        dynamic = "\n\n".join([
             f"[지금 시각] {now:%Y-%m-%d %H:%M}",
             self.state.to_prompt(),
             self.memory.to_prompt(user_text, now=now),
-            TOOL_RULES,
-            OUTPUT_RULES,
         ])
+        return static + CACHE_MARK + dynamic
 
     def _run_llm(self, system: str, messages: list[dict]) -> tuple[LLMResponse, list[dict]]:
         """도구 호출이 끝날 때까지 LLM과 주고받는다."""

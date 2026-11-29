@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
+from logic_core.logs import get_logger
 from logic_core.tools import Tool, ToolError
 from logic_core.triggers import Notice
 
@@ -310,7 +311,9 @@ class AutoCleaner:
         try:
             report = clean(self.roots(), settings.min_age_days, now)
         except Exception:
+            get_logger("cleanup").exception("자동 청소 실패")
             report = CleanupReport(finished_at=now.isoformat(timespec="seconds"))
+        get_logger("cleanup").info("자동 청소: 파일 %d개, %s", report.files, human_size(report.bytes))
         settings.last_run = now.isoformat(timespec="seconds")
         settings.last_report = asdict(report)
         self.save(settings)

@@ -1,6 +1,6 @@
 """방부 설정 창 (탭 구조).
 
-탭: API 키 / 캐릭터(이름·성격·말소리) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더)
+탭: API 키 / 캐릭터(이름·성격·말소리) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더) / 일반(자동 실행·모델·예산·알림 규칙, 맨 앞)
 """
 
 from __future__ import annotations
@@ -15,9 +15,11 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.appearance import AppearanceStore
-from desktop.settings_tabs import AppearanceTab, AppsTab, CharacterTab, CleanupTab, DocumentsTab, SecurityTab, WebTab
+from desktop.settings_tabs import (
+    AppearanceTab, AppsTab, CharacterTab, CleanupTab, DocumentsTab, GeneralTab, SecurityTab, WebTab,
+)
 from desktop.ui_logic import (
-    TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_RAG, TAB_SECURITY, TAB_WEB,
+    TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG, TAB_SECURITY, TAB_WEB,
 )
 from logic_core.keystore import KeyStore, KeyStoreError, validate_api_key
 from logic_core.security.scanner import SecurityScanner
@@ -161,10 +163,11 @@ class SettingsDialog(QDialog):
     cleanup_changed = Signal()
     rag_changed = Signal(bool)
     reindex_requested = Signal()
+    general_changed = Signal()
 
     def __init__(self, store: KeyStore, settings: Settings, appearance: AppearanceStore,
                  scanner: SecurityScanner, parent=None, first_run: bool = False, defender=None,
-                 index=None, indexer_running=lambda: False):
+                 index=None, indexer_running=lambda: False, usage=None):
         super().__init__(parent)
         self.setWindowTitle("방부 설정")
         self.setMinimumWidth(560)
@@ -173,6 +176,10 @@ class SettingsDialog(QDialog):
         self.tabs = QTabWidget()
         self.api_tab = ApiKeyTab(store)
         self.api_tab.key_changed.connect(self.key_changed)
+        if usage is not None:
+            self.general_tab = GeneralTab(settings, usage)
+            self.general_tab.general_changed.connect(self.general_changed)
+            self.tabs.addTab(self.general_tab, TAB_GENERAL)
         self.tabs.addTab(self.api_tab, TAB_API)
         self.character_tab = CharacterTab(settings)
         self.character_tab.profile_changed.connect(self.profile_changed)

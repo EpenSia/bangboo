@@ -9,6 +9,7 @@ API 키는 설정 창에서 등록하면 Windows 자격 증명 관리자에 저�
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from datetime import date, datetime
@@ -18,12 +19,15 @@ from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
+from desktop.autostart import app_base_dir
 from desktop.character import CharacterWindow, load_pixmap
 from desktop.fullscreen import idle_seconds, is_fullscreen_app_active
 from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
+from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
-    SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_RAG, TAB_SECURITY, TAB_WEB,
+    SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
+    TAB_SECURITY, TAB_WEB,
     find_character_image,
     needs_dialog,
     settings_target,
@@ -35,6 +39,7 @@ from logic_core.commands import handle_command, is_command
 from logic_core.core import AnthropicLLM, LogicCore, summarize_tools
 from logic_core.errors import describe_error
 from logic_core.keystore import KeyStore, resolve_api_key
+from logic_core.logs import get_logger, setup_logging
 from logic_core.persona import CharacterProfile, make_example
 from logic_core.settings import Settings
 from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
@@ -48,6 +53,9 @@ from logic_core.security.assistant import SecurityTrigger, register_security_too
 from logic_core.security.defender import DefenderStatusCache, DefenderTrigger
 from logic_core.security.scanner import ScanLoop, SecurityScanner
 from logic_core.triggers import KeyExpiryTrigger, Notice, NoticeManager
+from logic_core.usage import DEFAULT_MODEL, BudgetTrigger, UsageTracker, make_usage_tool, over_budget
+
+log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.tools import Tool
 
@@ -59,6 +67,8 @@ APP_HELP = [
     ("/security", "설정 창의 '보안' 탭 열기 (감시 켜기, 발견 항목, 격리 파일)"),
     ("/clean", "설정 창의 '청소' 탭 열기 (임시 파일 정리, 메모리 현황, 자동 청소)"),
     ("/docs", "설정 창의 '문서 검색' 탭 열기 (방부가 읽을 문서 폴더 등록)"),
+    ("/general", "설정 창의 '일반' 탭 열기 (자동 실행, 모델, 예산, 알림 규칙)"),
+    ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
     ("/notice", "먼저 말 걸기 시험 (조용한 시간과 상관없이 지금 기분으로 인사)"),
     ("/debug", "말풍선에 사용한 도구 표시 켜기·끄기"),
@@ -106,7 +116,9 @@ class BangbooApp(QObject):
 
         # ── 로직코어 준비 ──
         self.settings = Settings.load()
+        self.usage = UsageTracker()
         tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm))
+        tools.register(make_usage_tool(self.usage, lambda: self.settings.general.budget_usd))
         tools.register(self._open_settings_tool())
         register_security_tools(tools, self.scanner, self.defender)
         # ── 문서 검색 (RAG): 방부 자신의 data 폴더(기억·보안 기록)는 절대 색인하지 않음 ──
@@ -158,7 +170,9 @@ class BangbooApp(QObject):
             SecurityTrigger(self.scanner),                         # 새 의심 파일·자동 실행 등록
             DefenderTrigger(self.defender, lambda: self.scanner.state.enabled),   # 실시간 보호 꺼짐
             CleanupReportTrigger(lambda: self.settings.cleanup),   # 자동 청소 결과
-        ])
+            BudgetTrigger(self.usage, lambda: self.settings.general.budget_usd,
+                          lambda: self.settings.general.stop_over_budget),   # 월 예산 50·80·100%
+        ], policy=self.settings.general.notice_policy())
         if self.scanner.state.enabled:
             self.scan_loop.start()
         self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))   # 방해 금지 상태 반영
@@ -191,9 +205,21 @@ class BangbooApp(QObject):
         self.core.state.last_interaction = datetime.now()
 
     # ── LLM / 키 ──────────────────────────────────────────
-    @staticmethod
-    def _make_llm(key: str | None):
-        return AnthropicLLM(api_key=key) if key else MissingKeyLLM()
+    def _make_llm(self, key: str | None):
+        if not key:
+            return MissingKeyLLM()
+        g = self.settings.general
+        return AnthropicLLM(api_key=key, model=g.model_chat or None, doc_model=g.model_docs or None,
+                            on_usage=self.usage.record)   # 호출마다 사용량을 쌓음 (예산 알림용)
+
+    @Slot()
+    def _on_general_changed(self) -> None:
+        g = self.settings.general
+        if isinstance(self.core.llm, AnthropicLLM):   # 재시작 없이 다음 대화부터 새 모델
+            self.core.llm.model = g.model_chat or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
+            self.core.llm.doc_model = g.model_docs or self.core.llm.model
+        self.notices.policy = g.notice_policy()
+        log.info("일반 설정 변경: 대화 모델 %s, 예산 %.2f", g.model_chat or "(기본)", g.budget_usd)
 
     @Slot(object)
     def _on_key_changed(self, key) -> None:
@@ -206,7 +232,7 @@ class BangbooApp(QObject):
 
     def _open_settings_tool(self) -> Tool:
         """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
-        tabs = [TAB_API, TAB_CHARACTER, TAB_APPEARANCE, TAB_APPS, TAB_WEB, TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
+        tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_APPEARANCE, TAB_APPS, TAB_WEB, TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
 
         def run(args: dict) -> str:
             tab = args.get("tab") if args.get("tab") in tabs else ""
@@ -220,7 +246,8 @@ class BangbooApp(QObject):
                 "실행할 앱을 등록·수정하고 싶어 하거나(앱 탭), "
                 "즐겨찾기 사이트·브라우저·문서 폴더를 바꾸고 싶어 하거나(웹·문서 탭), "
                 "보안 감시를 켜거나 감시 폴더·격리 파일을 관리하고 싶어 하거나(보안 탭), "
-                "자동 청소를 설정하고 싶어 하거나(청소 탭), 문서 검색 폴더를 등록하고 싶어 할 때(문서 검색 탭) 쓴다."
+                "자동 청소를 설정하고 싶어 하거나(청소 탭), 문서 검색 폴더를 등록하고 싶어 하거나(문서 검색 탭), "
+                "모델·예산·알림 규칙·자동 실행을 바꾸고 싶어 할 때(일반 탭) 쓴다."
             ),
             input_schema={
                 "type": "object",
@@ -236,8 +263,10 @@ class BangbooApp(QObject):
         if self.settings_dialog is None:
             self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
                                                   first_run=first_run, defender=self.defender,
-                                                  index=self.doc_index, indexer_running=lambda: self.indexer.running)
+                                                  index=self.doc_index, indexer_running=lambda: self.indexer.running,
+                                                  usage=self.usage)
             self.settings_dialog.rag_changed.connect(self._on_rag_changed)
+            self.settings_dialog.general_changed.connect(self._on_general_changed)
             self.settings_dialog.reindex_requested.connect(self.indexer.reindex_now)
             self.settings_dialog.key_changed.connect(self._on_key_changed)
             self.settings_dialog.profile_changed.connect(self._on_profile_changed)
@@ -308,6 +337,11 @@ class BangbooApp(QObject):
         if is_command(text):
             self._run_command(text)
             return
+        g = self.settings.general
+        if g.stop_over_budget and over_budget(self.usage, g.budget_usd):
+            self._say("이번 달 예산을 다 써서 대화는 쉬고 있어요. 설정 창 '일반' 탭에서 예산을 바꿀 수 있어요. "
+                      "(알림·보안 감시·청소는 계속해요)", "sleepy")
+            return
         self.window.set_busy(True)
         example = make_example(self.core.profile.voice_pack())
         self.window.show_thinking(f"{example}…?" if example else "")
@@ -316,6 +350,8 @@ class BangbooApp(QObject):
     @Slot(object)
     def _on_reply(self, reply) -> None:
         self.window.set_busy(False)
+        if reply.tools_used:   # 무슨 도구를 썼는지만 기록 (대화 내용은 기록하지 않음)
+            log.info("도구: %s", ", ".join(f"{u['name']}({'성공' if u['ok'] else '실패'})" for u in reply.tools_used))
         subtitle = reply.subtitle
         if self.debug and reply.tools_used:
             subtitle += "\n" + summarize_tools(reply.tools_used).strip()
@@ -325,6 +361,7 @@ class BangbooApp(QObject):
     def _on_error(self, message: str) -> None:
         self.window.set_busy(False)
         info = describe_error(message)   # 크레딧 부족, 키 만료, 한도 초과 등을 알아듣기 쉽게
+        log.warning("대화 오류: %s (%s)", info.kind, message.split(":", 1)[0])
         self._say(info.subtitle, info.emotion)
         if info.open_api_settings:
             self.open_settings(TAB_API)
@@ -341,6 +378,9 @@ class BangbooApp(QObject):
             self.window.input.hide()
             self.window.hide()
             self.tray.showMessage("방부", "트레이 아이콘을 클릭하면 다시 나타나요.")
+            return
+        if cmd == "/usage":
+            self.window.show_notice(self.usage.summary())
             return
         if cmd == "/notice":
             # 조용한 시간·한도와 상관없이 지금 상태로 인사를 해 봄 (테스트용)
@@ -431,6 +471,7 @@ class BangbooApp(QObject):
         return self.core.state
 
     def _deliver(self, notice: Notice) -> None:
+        log.info("알림: %s (%s)", notice.id.split(":", 1)[0], notice.priority)
         text = notice.text
         if notice.action == "open_settings:API 키":
             text += " ('API 키 바꿔줘'라고 하면 설정 창을 열어 드릴게요.)"
@@ -466,7 +507,14 @@ class BangbooApp(QObject):
         else:
             self._say("방해 금지 모드를 껐어요. 알려 드릴 게 생기면 말할게요!", "happy")
 
+    def come_forward(self) -> None:
+        """방부를 또 실행하려고 하면: 새로 켜지 않고 지금 방부가 앞으로 나옴."""
+        self.window.show()
+        self.window.raise_()
+        self._say("저 여기 있어요! 방부는 하나만 있으면 돼요~", "happy")
+
     def quit(self) -> None:
+        log.info("방부 종료")
         self.notice_timer.stop()
         self.cleanup_timer.stop()
         self.scan_loop.stop()
@@ -479,9 +527,17 @@ class BangbooApp(QObject):
 
 
 def main() -> None:
+    # 어디서 실행되든(자동 실행, 바로가기) 방부 폴더를 기준으로 data·assets·config를 찾게
+    os.chdir(app_base_dir())
+    log_path = setup_logging()
+    log.info("방부 시작 (로그: %s)", log_path)
     load_dotenv()   # 예전 방식(.env의 키)도 계속 지원
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)   # 창을 숨겨도 트레이에서 계속 실행
+
+    if notify_running_instance():          # 이미 켜져 있으면 그 방부를 앞으로 불러내고 끝
+        log.info("이미 실행 중이라 종료")
+        sys.exit(0)
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
         QMessageBox.critical(None, "방부", "시스템 트레이를 사용할 수 없어요.")
@@ -490,9 +546,11 @@ def main() -> None:
     try:
         bangboo = BangbooApp(app)
     except Exception as e:
+        log.exception("시작 실패")
         QMessageBox.critical(None, "방부", f"방부를 깨우지 못했어요.\n\n{type(e).__name__}: {e}")
         sys.exit(1)
 
+    single = SingleInstanceServer(bangboo.come_forward)   # 나중에 또 켜면 이 방부가 나옴
     app.aboutToQuit.connect(bangboo.core.save)
     sys.exit(app.exec())
 

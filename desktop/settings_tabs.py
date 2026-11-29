@@ -1,22 +1,24 @@
-"""설정 창의 '캐릭터'(이름·성격·말소리), '외형'(감정별 그림), '앱'(실행할 앱), '웹·문서'(즐겨찾기·브라우저·문서 폴더), '보안'(감시·발견·격리), '청소'(임시 파일·메모리), '문서 검색'(RAG 폴더) 탭."""
+"""설정 창의 '캐릭터'(이름·성격·말소리), '외형'(감정별 그림), '앱'(실행할 앱), '웹·문서'(즐겨찾기·브라우저·문서 폴더), '보안'(감시·발견·격리), '청소'(임시 파일·메모리), '문서 검색'(RAG 폴더), '일반'(자동 실행·모델·예산·알림 규칙) 탭."""
 
 from __future__ import annotations
 
 import html
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTime, Signal
 from PySide6.QtGui import QGuiApplication, QImageReader, QMovie
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QSpinBox, QTimeEdit, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from desktop import autostart
 from desktop.appearance import EMOTION_LABELS, EMOTIONS, AppearanceError, AppearanceStore, check_image_file
 from desktop.character import load_movie, load_pixmap
 from desktop.ui_logic import IMAGE_EXTS, find_character_image
@@ -36,6 +38,7 @@ from logic_core.persona import MAX_DESCRIPTION_LEN, MAX_NAME_LEN, PRESETS, Chara
 from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
+from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
 
 PREVIEW_LINES = [("안녕하세요!", "happy"), ("오늘 일정이 세 개 남았어요!", "excited"),
                  ("오래 기다렸어요...", "sad"), ("방금 뭐라고 했어요?", "confused")]
@@ -1339,3 +1342,160 @@ class DocumentsTab(QWidget):
             rows.append(f"<b>{html.escape(Path(h.path).name)}</b> ({h.start_line}~{h.end_line}줄) "
                         f"<span style='color:#7a8a89'>{preview}…</span>")
         self.results.setText("<br>".join(rows))
+
+
+# ── 일반 탭 ───────────────────────────────────────────────
+class GeneralTab(QWidget):
+    general_changed = Signal()
+
+    def __init__(self, settings: Settings, usage: UsageTracker):
+        super().__init__()
+        self.settings = settings
+        self.usage = usage
+
+        # 자동 실행
+        self.autostart = QCheckBox("Windows를 켤 때 방부도 같이 켜기")
+        self.autostart.setEnabled(sys.platform == "win32")
+        self.autostart.toggled.connect(self._toggle_autostart)
+
+        # 모델
+        self.model_chat = QComboBox()
+        self.model_docs = QComboBox()
+        self.model_docs.addItem("대화 모델과 같게", "")
+        for model, label in MODEL_CHOICES:
+            self.model_chat.addItem(label, model)
+            self.model_docs.addItem(label, model)
+        model_note = QLabel("일상 대화는 Haiku로도 충분해요. 비용이 Sonnet의 약 1/20이에요.")
+        model_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        # 예산
+        self.budget = QDoubleSpinBox()
+        self.budget.setRange(0, 1000)
+        self.budget.setDecimals(2)
+        self.budget.setSingleStep(1)
+        self.budget.setPrefix("$ ")
+        self.budget.setSpecialValueText("끔")
+        self.stop_over = QCheckBox("예산을 넘으면 대화 쉬기 (알림·감시·청소는 계속)")
+        self.usage_label = QLabel()
+        self.usage_label.setWordWrap(True)
+        usage_refresh = QPushButton("새로고침")
+        usage_refresh.clicked.connect(self._refresh_usage)
+        usage_row = QHBoxLayout()
+        usage_row.addWidget(self.usage_label, 1)
+        usage_row.addWidget(usage_refresh)
+        usage_note = QLabel("가격표로 계산한 예상치예요. 실제 청구액은 Claude Console에서 확인해 주세요.")
+        usage_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        # 알림 규칙
+        self.quiet_start = QTimeEdit()
+        self.quiet_end = QTimeEdit()
+        for t in (self.quiet_start, self.quiet_end):
+            t.setDisplayFormat("HH:mm")
+        quiet_row = QHBoxLayout()
+        quiet_row.addWidget(self.quiet_start)
+        quiet_row.addWidget(QLabel("부터"))
+        quiet_row.addWidget(self.quiet_end)
+        quiet_row.addWidget(QLabel("까지 (같게 하면 조용한 시간 없음)"))
+        quiet_row.addStretch()
+        self.daily_limit = QSpinBox()
+        self.daily_limit.setRange(0, 30)
+        self.daily_limit.setSuffix(" 번 (긴급 알림은 제외)")
+
+        logs = QPushButton("로그 폴더 열기")
+        logs.clicked.connect(self._open_logs)
+
+        form = QFormLayout()
+        form.addRow("", self.autostart)
+        form.addRow("대화 모델", self.model_chat)
+        form.addRow("문서 작성 모델", self.model_docs)
+        form.addRow("", model_note)
+        form.addRow("월 예산", self.budget)
+        form.addRow("", self.stop_over)
+        form.addRow("이번 달 사용량", usage_row)
+        form.addRow("", usage_note)
+        form.addRow("조용한 시간", quiet_row)
+        form.addRow("하루 알림 수", self.daily_limit)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addStretch()
+        layout.addWidget(logs, alignment=Qt.AlignmentFlag.AlignLeft)
+
+        self._fill()
+        for combo in (self.model_chat, self.model_docs):
+            combo.activated.connect(self._save)
+        self.budget.editingFinished.connect(self._save)
+        self.stop_over.toggled.connect(self._save)
+        for t in (self.quiet_start, self.quiet_end):
+            t.editingFinished.connect(self._save)
+        self.daily_limit.editingFinished.connect(self._save)
+
+    def showEvent(self, event) -> None:
+        self._refresh_usage()
+        super().showEvent(event)
+
+    def _fill(self) -> None:
+        g = self.settings.general
+        self.autostart.blockSignals(True)
+        self.autostart.setChecked(autostart.is_enabled())
+        self.autostart.blockSignals(False)
+        chat = g.model_chat or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
+        self.model_chat.setCurrentIndex(max(0, self.model_chat.findData(chat)))
+        self.model_docs.setCurrentIndex(max(0, self.model_docs.findData(g.model_docs)))
+        self.budget.setValue(g.budget_usd)
+        self.stop_over.blockSignals(True)
+        self.stop_over.setChecked(g.stop_over_budget)
+        self.stop_over.blockSignals(False)
+        self.quiet_start.setTime(QTime.fromString(g.quiet_start, "HH:mm"))
+        self.quiet_end.setTime(QTime.fromString(g.quiet_end, "HH:mm"))
+        self.daily_limit.setValue(g.daily_limit)
+        self._refresh_usage()
+
+    def _refresh_usage(self) -> None:
+        text = self.usage.summary()
+        budget = self.settings.general.budget_usd
+        if budget > 0:
+            cost = self.usage.month_cost()
+            color = "#C0392B" if cost >= budget * 0.8 else "#2F5E5A"
+            text += f"<br><span style='color:{color}'>예산 ${budget:.2f} 중 {cost / budget * 100:.0f}% 사용</span>"
+        self.usage_label.setText(text)
+
+    def _save(self, *_args) -> None:
+        g = self.settings.general
+        previous = g.to_dict()
+        g.model_chat = self.model_chat.currentData() or ""
+        g.model_docs = self.model_docs.currentData() or ""
+        g.budget_usd = round(self.budget.value(), 2)
+        g.stop_over_budget = self.stop_over.isChecked()
+        g.quiet_start = self.quiet_start.time().toString("HH:mm")
+        g.quiet_end = self.quiet_end.time().toString("HH:mm")
+        g.daily_limit = self.daily_limit.value()
+        if g.to_dict() == previous:
+            return
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            for key, value in previous.items():
+                setattr(g, key, value)
+            QMessageBox.warning(self, "방부", str(e))
+            self._fill()
+            return
+        self._refresh_usage()
+        self.general_changed.emit()
+
+    def _toggle_autostart(self, on: bool) -> None:
+        try:
+            autostart.set_enabled(on)
+        except OSError as e:
+            QMessageBox.warning(self, "방부", f"자동 실행을 바꾸지 못했어요: {e}")
+            self.autostart.blockSignals(True)
+            self.autostart.setChecked(autostart.is_enabled())
+            self.autostart.blockSignals(False)
+
+    def _open_logs(self) -> None:
+        folder = Path("data/logs")
+        folder.mkdir(parents=True, exist_ok=True)
+        try:
+            default_opener(folder.resolve())
+        except OSError as e:
+            QMessageBox.warning(self, "방부", f"폴더를 열지 못했어요: {e}")

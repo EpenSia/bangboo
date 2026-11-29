@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from logic_core.logs import get_logger
 from logic_core.rag.index import DocumentIndex
 from logic_core.tools import Tool, ToolError
 
@@ -78,7 +79,7 @@ class RagIndexer:
             try:
                 self.run_once()
             except Exception:
-                pass
+                get_logger("rag").exception("문서 색인 실패")
             self._wake.wait(self.interval)
             self._wake.clear()
 

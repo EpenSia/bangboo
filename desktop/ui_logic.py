@@ -119,9 +119,10 @@ TAB_WEB = "웹·문서"
 TAB_SECURITY = "보안"
 TAB_CLEANUP = "청소"
 TAB_RAG = "문서 검색"
+TAB_GENERAL = "일반"
 
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
-TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG}   # 특정 탭을 바로 여는 명령
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL}   # 특정 탭을 바로 여는 명령
 
 _SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
 _SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
@@ -168,6 +169,13 @@ _TAB_PATTERNS.append((TAB_RAG, re.compile(
     r"(?:문서\s*검색|자료\s*검색|자료\s*폴더|검색\s*폴더|rag)\s*(?:설정|탭|폴더|옵션)?\S*\s*(?:좀\s*)?"
     r"(?:열|켜|띄|보여|바꾸|바꿔|바꿀|변경|추가|등록)",
     re.IGNORECASE,
+)))
+
+# 일반 탭: "모델 바꾸고 싶어", "예산 설정 열어줘", "조용한 시간 바꿀래", "알림 규칙 바꿔줘"
+# ('이번 달 비용 얼마야?'는 방부가 usage_report로 바로 대답)
+_TAB_PATTERNS.append((TAB_GENERAL, re.compile(
+    r"(?:모델|예산|조용한\s*시간|알림\s*(?:규칙|횟수|설정)|시작\s*시\s*자동\s*실행|일반\s*설정)\S*\s*(?:좀\s*)?"
+    r"(?:바꾸|바꿔|바꿀|변경|설정|열|켜|띄|보여|정할|정해|늘려|줄여)",
 )))
 
 # 앱 탭: "앱 등록해줘", "프로그램 추가하고 싶어", "앱 목록 보여줘"
