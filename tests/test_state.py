@@ -81,3 +81,26 @@ def test_save_and_load(tmp_path):
 def test_load_missing_file_returns_default(tmp_path):
     s = BangbooState.load(tmp_path / "none.json")
     assert s.energy == 80
+
+
+# ── 꺼져 있던 시간(잠) ────────────────────────────────────
+def test_wake_after_a_week_is_charged_but_a_bit_sad():
+    s = make_state(mood=20, energy=10)
+    s.wake(T0 + timedelta(days=7))
+    assert s.energy == 100            # 자는 동안 충전됨 (예전엔 0이 됐음)
+    assert s.mood == -30              # 서운하지만 상한(-30)까지만
+    assert s.last_update == T0 + timedelta(days=7)
+
+
+def test_wake_after_short_break_has_no_loneliness():
+    s = make_state(mood=10, energy=50)
+    s.wake(T0 + timedelta(hours=1))
+    assert s.energy == pytest.approx(70)
+    assert s.mood == pytest.approx(5)
+
+
+def test_wake_then_tick_continues_normally():
+    s = make_state(energy=50)
+    s.wake(T0 + timedelta(hours=2))      # 90
+    s.tick(T0 + timedelta(hours=4))      # 깨어 있는 2시간 → -8
+    assert s.energy == pytest.approx(82)

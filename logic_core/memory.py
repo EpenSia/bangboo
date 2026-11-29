@@ -27,11 +27,18 @@ W_RECENCY = 0.15       # 얼마나 최근 일인지
 W_IMPORTANCE = 0.15    # 얼마나 중요한 일인지
 RECENCY_HALF_LIFE_DAYS = 14   # 2주마다 '최근성' 점수가 절반이 됨
 MIN_SIMILARITY = 0.08         # 이보다 관련 없으면 아예 안 꺼냄
+DUPLICATE_SIMILARITY = 0.35   # 이보다 비슷하면 같은 일로 보고 새로 저장하지 않고 갱신
+
+# 거의 모든 기억에 들어가서 유사도만 부풀리는 말 (비교할 때 뺌)
+STOPWORDS = {
+    "주인", "주인이", "주인은", "주인님", "주인님이", "주인의", "주인을", "주인에게",
+    "했다", "한다", "했다고", "있다", "방부", "방부가", "방부를", "방부에게",
+}
 
 
 # ── 텍스트 유사도 ─────────────────────────────────────────
 def _bigrams(text: str) -> Counter[str]:
-    words = re.findall(r"[0-9A-Za-z가-힣]+", text.lower())
+    words = [w for w in re.findall(r"[0-9A-Za-z가-힣]+", text.lower()) if w not in STOPWORDS]
     grams: Counter[str] = Counter()
     for w in words:
         if len(w) == 1:
@@ -109,9 +116,23 @@ class EpisodicMemory:
         self.episodes: list[Episode] = []
 
     def add(self, text: str, importance: int = 3, now: datetime | None = None) -> Episode:
-        ep = Episode(text=text, importance=importance, created_at=now or datetime.now())
-        self.episodes.append(ep)
-        return ep
+        """에피소드를 저장한다. 거의 같은 기억이 이미 있으면 새로 만들지 않고 그 기억을 갱신한다."""
+        now = now or datetime.now()
+        new = Episode(text=text, importance=importance, created_at=now)
+
+        best, best_sim = None, 0.0
+        for ep in self.episodes:
+            sim = similarity(text, ep.text)
+            if sim > best_sim:
+                best, best_sim = ep, sim
+        if best is not None and best_sim >= DUPLICATE_SIMILARITY:
+            best.text = text                                   # 최신 표현으로
+            best.created_at = now                              # 최근 일로
+            best.importance = max(best.importance, new.importance)
+            return best
+
+        self.episodes.append(new)
+        return new
 
     def remove(self, episode_id: str) -> None:
         self.episodes = [e for e in self.episodes if e.id != episode_id]

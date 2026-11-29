@@ -2,7 +2,7 @@
 
     python -m logic_core.chat
 
-명령어: /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /debug 디버그 켜기·끄기, /quit 종료
+명령어: /help 도움말, /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /debug 디버그 켜기·끄기, /quit 종료
 """
 
 from dotenv import load_dotenv
@@ -26,6 +26,16 @@ def ask_approval(message: str) -> bool:
     return answer in ("y", "yes", "ㅇ", "응")
 
 
+HELP = """명령어
+  /help    도움말
+  /state   방부 상태 보기
+  /memory  방부가 기억하는 것 보기
+  /tools   방부가 할 수 있는 일 보기
+  /debug   디버그 정보 켜기·끄기
+  /quit    종료
+"""
+
+
 def notify(message: str) -> None:
     print(f"방부 > (알림) {message}")
 
@@ -37,7 +47,7 @@ def main() -> None:
     core = LogicCore(AnthropicLLM(), tools=tools, approver=ask_approval, notifier=notify)
     debug = False
 
-    print("방부가 깨어났어요! (/state, /memory, /tools, /debug, /quit)\n")
+    print("방부가 깨어났어요! (명령어는 /help)\n")
     while True:
         try:
             text = input("나 > ").strip()
@@ -65,6 +75,13 @@ def main() -> None:
         if text == "/debug":
             debug = not debug
             print(f"디버그 {'켜짐' if debug else '꺼짐'}\n")
+            continue
+        if text == "/help":
+            print(HELP)
+            continue
+        if text.startswith("/"):
+            # 오타 난 명령이 LLM으로 넘어가 API 비용을 쓰지 않도록 여기서 막음
+            print(f"'{text}'은(는) 모르는 명령이에요.\n{HELP}")
             continue
 
         reply = core.talk(text)

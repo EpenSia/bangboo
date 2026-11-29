@@ -3,7 +3,9 @@
 import json
 from datetime import datetime, timedelta
 
-from logic_core.core import MAX_TOOL_ROUNDS, LLMResponse, LogicCore, ToolCall, parse_llm_output
+import pytest
+
+from logic_core.core import MAX_TOOL_ROUNDS, LLMResponse, LogicCore, ToolCall, parse_llm_output, summarize_tools
 from logic_core.tools import Tool, ToolError, ToolRegistry
 
 NOW = datetime(2026, 11, 23, 9, 0)
@@ -118,7 +120,7 @@ def test_state_and_memory_persist_between_runs(tmp_path):
 
     reloaded = LogicCore(FakeLLM(), data_dir=tmp_path)
     assert reloaded.memory.facts.get("이름") == "민준"
-    assert reloaded.state.mood == mood
+    assert reloaded.state.mood == pytest.approx(mood, abs=0.01)   # 다시 켤 때 wake()로 아주 조금 변할 수 있음
 
 
 def test_broken_llm_output_does_not_crash(tmp_path):
@@ -145,11 +147,53 @@ def test_tool_call_result_is_sent_back_to_llm(tmp_path):
     assert "맑음" in result["content"] and result["is_error"] is False
 
 
-def test_tool_exchange_is_not_kept_in_short_term_memory(tmp_path):
+def test_short_term_memory_keeps_tool_summary(tmp_path):
+    # 도구를 썼다는 기록이 남아야 다음 턴에 같은 일을 다시 하지 않음
     core = LogicCore(FakeLLM(tool_call("get_weather"), answer(subtitle="맑아요")), data_dir=tmp_path, tools=registry())
     core.talk("날씨?", now=NOW)
     assert core.memory.short.to_messages() == [
-        {"role": "user", "content": "날씨?"}, {"role": "assistant", "content": "맑아요"}]
+        {"role": "user", "content": "날씨?"},
+        {"role": "assistant", "content": "[사용한 도구: get_weather → 성공]\n맑아요"},
+    ]
+
+
+def test_short_term_memory_without_tools_is_plain(tmp_path):
+    core = LogicCore(FakeLLM(answer(subtitle="안녕!")), data_dir=tmp_path)
+    core.talk("안녕", now=NOW)
+    assert core.memory.short.to_messages()[-1]["content"] == "안녕!"
+
+
+def test_summarize_tools_format():
+    used = [
+        {"name": "get_weather", "input": {}, "ok": True},
+        {"name": "launch_app", "input": {"app": "메모장"}, "ok": False},
+    ]
+    assert summarize_tools(used) == "[사용한 도구: get_weather → 성공, launch_app(app=메모장) → 실패]\n"
+    assert summarize_tools([]) == ""
+
+
+def test_previous_tool_summary_reaches_next_prompt(tmp_path):
+    llm = FakeLLM(tool_call("get_weather"), answer(subtitle="맑아요"), answer(subtitle="천만에요"))
+    core = LogicCore(llm, data_dir=tmp_path, tools=registry())
+    core.talk("날씨?", now=NOW)
+    core.talk("고마워", now=NOW)
+    history = llm.calls[2]["messages"]
+    assert history[1]["content"].startswith("[사용한 도구: get_weather → 성공]")
+
+
+def test_rules_forbid_unrequested_actions():
+    from logic_core.core import TOOL_RULES
+    assert "분명하게 요청했을 때만" in TOOL_RULES
+    assert "이미 한 일을 다시 하지 않는다" in TOOL_RULES
+
+
+def test_core_wakes_up_with_charged_energy(tmp_path):
+    first = LogicCore(FakeLLM(answer()), data_dir=tmp_path, now=NOW)
+    first.state.energy = 5
+    first.state.last_update = first.state.last_interaction = NOW
+    first.save()
+    later = LogicCore(FakeLLM(), data_dir=tmp_path, now=NOW + timedelta(days=7))
+    assert later.state.energy == 100
 
 
 def test_successful_tool_gives_task_done(tmp_path):

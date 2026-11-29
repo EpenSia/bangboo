@@ -36,6 +36,10 @@ MOOD_RECOVERY_PER_HOUR = 5       # 기분이 0(보통)으로 돌아가는 속도
 LONELY_AFTER_HOURS = 6           # 이 시간 넘게 방치하면 삐지기 시작
 LONELY_MOOD_PER_HOUR = 6         # 방치 중 시간당 기분 감소
 
+# ── 꺼져 있던 시간(잠) ────────────────────────────────────
+SLEEP_CHARGE_PER_HOUR = 20       # 자는 동안 시간당 에너지 충전
+MAX_OFFLINE_LONELY = 30          # 오래 꺼져 있어도 서운함은 이 이상 쌓이지 않음
+
 
 def _clamp(value: float, bounds: tuple[int, int]) -> float:
     low, high = bounds
@@ -75,6 +79,33 @@ class BangbooState:
 
         # 방치 중에는 회복 없이 점점 삐진다
         self.mood = _clamp(self.mood - LONELY_MOOD_PER_HOUR * lonely_hours, MOOD_RANGE)
+
+        self.last_update = now
+
+    # ── 다시 켜졌을 때 ────────────────────────────────────
+    def wake(self, now: datetime | None = None) -> None:
+        """프로그램이 꺼져 있던 시간을 '잠'으로 처리한다. 프로그램을 켤 때 한 번 부른다.
+
+        - 에너지는 자는 동안 충전된다 (깨어 있을 때처럼 닳지 않음)
+        - 기분은 보통 쪽으로 돌아오지만, 오래 방치됐으면 서운함이 남는다 (상한 있음)
+        """
+        now = now or datetime.now()
+        hours = (now - self.last_update).total_seconds() / 3600
+        if hours <= 0:
+            return
+
+        self.energy = _clamp(self.energy + SLEEP_CHARGE_PER_HOUR * hours, ENERGY_RANGE)
+
+        recovery = MOOD_RECOVERY_PER_HOUR * hours
+        if self.mood > 0:
+            self.mood = max(0.0, self.mood - recovery)
+        elif self.mood < 0:
+            self.mood = min(0.0, self.mood + recovery)
+
+        lonely_start = self.last_interaction.timestamp() + LONELY_AFTER_HOURS * 3600
+        lonely_hours = max(0.0, (now.timestamp() - max(lonely_start, self.last_update.timestamp())) / 3600)
+        lonely_drop = min(LONELY_MOOD_PER_HOUR * lonely_hours, MAX_OFFLINE_LONELY)
+        self.mood = _clamp(self.mood - lonely_drop, MOOD_RANGE)
 
         self.last_update = now
 

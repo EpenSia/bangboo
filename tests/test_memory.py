@@ -68,23 +68,32 @@ def test_search_returns_nothing_for_unrelated_query():
 
 
 def test_recent_and_important_rank_higher_when_equally_related():
+    # 같은 문장은 add()에서 합쳐지므로, 순위 비교를 위해 직접 넣는다
     em = EpisodicMemory()
-    old = em.add("주인이 시험을 봤다", importance=3, now=NOW - timedelta(days=60))
-    new = em.add("주인이 시험을 봤다", importance=3, now=NOW - timedelta(days=1))
+    old = Episode("주인이 시험을 봤다", importance=3, created_at=NOW - timedelta(days=60))
+    new = Episode("주인이 시험을 봤다", importance=3, created_at=NOW - timedelta(days=1))
+    em.episodes += [old, new]
     ranked = [ep.id for ep, _ in em.search("시험", now=NOW)]
     assert ranked[0] == new.id and ranked[1] == old.id
 
     em2 = EpisodicMemory()
-    low = em2.add("주인이 시험을 봤다", importance=1, now=NOW)
-    high = em2.add("주인이 시험을 봤다", importance=5, now=NOW)
+    low = Episode("주인이 시험을 봤다", importance=1, created_at=NOW)
+    high = Episode("주인이 시험을 봤다", importance=5, created_at=NOW)
+    em2.episodes += [low, high]
     assert em2.search("시험", now=NOW)[0][0].id == high.id
-    assert low.id != high.id
 
 
 def test_search_respects_k():
     em = EpisodicMemory()
-    for i in range(10):
-        em.add(f"주인이 시험 {i}번째 공부를 했다", now=NOW)
+    for text in [
+        "주인이 수학 시험 공부를 하다가 밤을 새웠다",
+        "주인이 영어 시험 결과에 실망했다",
+        "주인이 시험 끝나고 친구들과 여행을 갔다",
+        "주인이 자격증 시험 접수를 깜빡했다",
+        "주인이 시험공부용 새 노트를 샀다",
+    ]:
+        em.add(text, now=NOW)
+    assert len(em.episodes) == 5
     assert len(em.search("시험 공부", k=3, now=NOW)) == 3
 
 
@@ -124,3 +133,51 @@ def test_save_and_load_roundtrip(tmp_path):
 def test_load_from_empty_folder(tmp_path):
     mem = BangbooMemory.load(tmp_path / "없는폴더")
     assert mem.facts.facts == {} and mem.episodes.episodes == []
+
+
+# ── 중복 기억 ─────────────────────────────────────────────
+def test_near_duplicate_episodes_are_merged():
+    # 실제로 세 번 중복 저장됐던 문장들
+    em = EpisodicMemory()
+    em.add("주인이 이직 준비 중이라 바빠서 방부를 오랫동안 찾지 못했다", importance=3, now=NOW)
+    em.add("주인이 요즘 이직 준비 중이라 바빴다고 했다", importance=2, now=NOW + timedelta(minutes=1))
+    last = em.add("주인이 이직 준비 중이라 바빠서 오랜만에 찾아왔다고 했다", importance=3,
+                  now=NOW + timedelta(minutes=2))
+    assert len(em.episodes) == 1
+    assert em.episodes[0] is last
+    assert last.text == "주인이 이직 준비 중이라 바빠서 오랜만에 찾아왔다고 했다"
+    assert last.created_at == NOW + timedelta(minutes=2)
+    assert last.importance == 3
+
+
+def test_different_events_on_same_topic_are_kept():
+    em = EpisodicMemory()
+    em.add("주인이 다음 주에 시험을 본다", now=NOW)
+    em.add("주인이 시험에 합격했다", now=NOW)
+    em.add("주인이 이직에 성공했다", now=NOW)
+    assert len(em.episodes) == 3
+
+
+def test_merge_keeps_higher_importance():
+    em = EpisodicMemory()
+    em.add("주인이 이직 준비 중이라 바빴다", importance=5, now=NOW)
+    ep = em.add("주인이 요즘 이직 준비 중이라 바빴다", importance=2, now=NOW)
+    assert len(em.episodes) == 1 and ep.importance == 5
+
+
+def test_load_merges_old_duplicates(tmp_path):
+    # 수정 전에 중복 저장된 파일도 불러올 때 정리된다
+    import json
+    path = tmp_path / "episodes.json"
+    rows = [
+        {"text": "주인이 이직 준비 중이라 바빠서 방부를 오랫동안 찾지 못했다", "importance": 3,
+         "created_at": NOW.isoformat(), "id": "a"},
+        {"text": "주인이 요즘 이직 준비 중이라 바빴다고 했다", "importance": 3,
+         "created_at": (NOW + timedelta(minutes=1)).isoformat(), "id": "b"},
+        {"text": "주인이 새 키보드를 샀다", "importance": 2,
+         "created_at": NOW.isoformat(), "id": "c"},
+    ]
+    path.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    mem = BangbooMemory.load(tmp_path)
+    texts = sorted(e.text for e in mem.episodes.episodes)
+    assert texts == ["주인이 새 키보드를 샀다", "주인이 요즘 이직 준비 중이라 바빴다고 했다"]
