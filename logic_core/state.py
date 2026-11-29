@@ -109,6 +109,12 @@ class BangbooState:
 
         self.last_update = now
 
+    # ── 테스트용: 에너지 직접 설정 ────────────────────────
+    def set_energy(self, level: float, now: datetime | None = None) -> None:
+        """에너지를 정해진 값으로 맞춘다 (/energy 명령용). 기분·친밀도는 건드리지 않는다."""
+        self.tick(now)   # 지금까지 흐른 시간을 먼저 반영해야 설정값이 바로 깎이지 않음
+        self.energy = _clamp(level, ENERGY_RANGE)
+
     # ── 이벤트 ────────────────────────────────────────────
     def apply_event(self, event: str, now: datetime | None = None) -> None:
         """이벤트를 반영한다. 반영 전에 흐른 시간부터 계산한다."""

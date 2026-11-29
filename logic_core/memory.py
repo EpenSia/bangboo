@@ -195,9 +195,15 @@ class BangbooMemory:
         if facts_path.exists():
             mem.facts.facts = json.loads(facts_path.read_text(encoding="utf-8"))
         if episodes_path.exists():
+            loaded = []
             for d in json.loads(episodes_path.read_text(encoding="utf-8")):
                 d["created_at"] = datetime.fromisoformat(d["created_at"])
-                mem.episodes.episodes.append(Episode(**d))
+                loaded.append(Episode(**d))
+            # 예전에 중복으로 저장된 기억이 있으면 불러오면서 합친다 (오래된 것부터 넣어서 최신 표현이 남음)
+            for ep in sorted(loaded, key=lambda e: e.created_at):
+                merged = mem.episodes.add(ep.text, ep.importance, ep.created_at)
+                if merged.text == ep.text and merged.created_at == ep.created_at:
+                    merged.id = ep.id   # 합쳐지지 않은 기억은 원래 id 유지
         return mem
 
 

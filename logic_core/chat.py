@@ -2,13 +2,14 @@
 
     python -m logic_core.chat
 
-명령어: /help 도움말, /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /debug 디버그 켜기·끄기, /quit 종료
+명령어: /help 도움말, /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /energy 에너지 보기·충전, /debug 디버그 켜기·끄기, /quit 종료
 """
 
 from dotenv import load_dotenv
 
 from logic_core.abilities.apps import make_launch_tool
 from logic_core.abilities.weather import make_weather_tool
+from logic_core.commands import parse_energy_command
 from logic_core.core import AnthropicLLM, LogicCore
 from logic_core.settings import Settings
 from logic_core.tools import ToolRegistry
@@ -31,6 +32,7 @@ HELP = """명령어
   /state   방부 상태 보기
   /memory  방부가 기억하는 것 보기
   /tools   방부가 할 수 있는 일 보기
+  /energy  에너지 보기 (테스트용 충전: /energy charge full, /energy charge 50%)
   /debug   디버그 정보 켜기·끄기
   /quit    종료
 """
@@ -75,6 +77,20 @@ def main() -> None:
         if text == "/debug":
             debug = not debug
             print(f"디버그 {'켜짐' if debug else '꺼짐'}\n")
+            continue
+        if text.lower().startswith("/energy"):
+            try:
+                level = parse_energy_command(text)
+            except ValueError as e:
+                print(f"{e}\n")
+                continue
+            if level is not None:
+                core.state.set_energy(level)
+                core.save()
+                print(f"에너지를 {level:g}%로 맞췄어요.")
+            else:
+                core.state.tick()
+            print(f"현재 에너지: {core.state.energy:.0f}% / {core.state.to_prompt()}\n")
             continue
         if text == "/help":
             print(HELP)
