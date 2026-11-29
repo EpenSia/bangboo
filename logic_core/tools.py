@@ -1,0 +1,97 @@
+"""방부 능력(도구) 기본 구조.
+
+모든 도구에는 권한 등급이 있다.
+- free    : 읽기만 하는 것 (날씨, 문서 검색) → 바로 실행
+- notify  : 되돌리기 쉬운 것 (등록된 앱 실행) → 주인에게 알리고 실행
+- approve : 되돌리기 어려운 것 (파일 격리·삭제, 외부 전송) → 주인이 허락해야 실행
+
+도구 함수는 dict를 받아 str 또는 dict를 돌려준다.
+실패는 ToolError로 알리고, 그 외 예외도 여기서 잡아서 방부가 멈추지 않게 한다.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any, Callable, Literal
+
+Permission = Literal["free", "notify", "approve"]
+
+
+class ToolError(Exception):
+    """도구가 일을 못 했을 때. 메시지는 LLM에게 그대로 전달된다."""
+
+
+@dataclass
+class Tool:
+    name: str
+    description: str
+    input_schema: dict
+    func: Callable[[dict], Any]
+    permission: Permission = "free"
+    # notify/approve일 때 주인에게 보여 줄 문장 (예: "'메모장'을 실행할게요.")
+    describe_action: Callable[[dict], str] | None = None
+
+    def action_text(self, args: dict) -> str:
+        if self.describe_action:
+            return self.describe_action(args)
+        return f"{self.name} 도구를 실행할게요. ({json.dumps(args, ensure_ascii=False)})"
+
+
+@dataclass
+class ToolResult:
+    content: str
+    is_error: bool = False
+
+
+class ToolRegistry:
+    def __init__(self) -> None:
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool | None) -> None:
+        if tool is None:          # 설정이 없어 만들어지지 않은 도구는 건너뜀
+            return
+        if tool.name in self._tools:
+            raise ValueError(f"이미 등록된 도구: {tool.name}")
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    def names(self) -> list[str]:
+        return list(self._tools)
+
+    def schemas(self) -> list[dict]:
+        """LLM API에 넘길 도구 목록."""
+        return [
+            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
+            for t in self._tools.values()
+        ]
+
+    def execute(
+        self,
+        name: str,
+        args: dict,
+        approver: Callable[[str], bool],
+        notifier: Callable[[str], None],
+    ) -> ToolResult:
+        tool = self._tools.get(name)
+        if tool is None:
+            return ToolResult(f"없는 도구예요: {name}", is_error=True)
+
+        if tool.permission == "approve":
+            if not approver(tool.action_text(args)):
+                return ToolResult("주인이 허락하지 않아서 실행하지 않았어요.")
+        elif tool.permission == "notify":
+            notifier(tool.action_text(args))
+
+        try:
+            result = tool.func(args)
+        except ToolError as e:
+            return ToolResult(str(e), is_error=True)
+        except Exception as e:  # 예상 못 한 오류도 방부를 멈추게 하지 않음
+            return ToolResult(f"도구 실행 중 오류가 났어요 ({type(e).__name__}: {e})", is_error=True)
+
+        if isinstance(result, str):
+            return ToolResult(result)
+        return ToolResult(json.dumps(result, ensure_ascii=False))

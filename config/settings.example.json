@@ -1,0 +1,21 @@
+{
+  "location": {
+    "name": "서울",
+    "latitude": 37.5665,
+    "longitude": 126.978
+  },
+  "apps": {
+    "메모장": {
+      "path": "notepad.exe",
+      "aliases": ["notepad", "노트패드"]
+    },
+    "젠존제": {
+      "path": "",
+      "aliases": ["젠레스 존 제로", "ZZZ", "Zenless Zone Zero"]
+    },
+    "Claude": {
+      "path": "",
+      "aliases": ["클로드", "클로드 ai", "Claude AI"]
+    }
+  }
+}
