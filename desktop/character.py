@@ -13,13 +13,15 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QMovie, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QLabel, QLineEdit, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMenu, QVBoxLayout, QWidget
 
+from logic_core.logs import get_logger
 from desktop.ui_logic import (
     InputHistory, UiPrefs, bubble_duration_ms, bubble_html, default_position, find_character_image, notice_html,
     valid_position,
 )
 
+log = get_logger(__name__)
 WINDOW_SIZE = (280, 380)
 CHARACTER_SIZE = 150
 BUBBLE_AREA_HEIGHT = 180
@@ -44,6 +46,15 @@ class HistoryLineEdit(QLineEdit):
     def __init__(self, history: InputHistory):
         super().__init__()
         self.history = history
+
+    def mousePressEvent(self, event) -> None:
+        # 테두리 없는 도구 창은 옮긴 뒤 Windows가 키보드 입력을 다른 창에 둔 채로 남길 때가 있음
+        # → 입력창을 누르면 확실히 이 창을 앞으로 가져오고 입력창에 커서를 둔다
+        window = self.window()
+        window.raise_()
+        window.activateWindow()
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        super().mousePressEvent(event)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Up:
@@ -101,7 +112,12 @@ class CharacterWindow(QWidget):
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedSize(*WINDOW_SIZE)
+        # 크기를 '고정'(최소=최대)하지 않는다: 배율이 다른 모니터(예: 4K 200% ↔ FHD 100%)로 옮기면
+        # Windows와 Qt가 크기를 두고 다투면서(setGeometry 경고) 투명 창이 다시 그려지지 않아
+        # 입력창에 글자가 안 보이는 문제가 있었음. 크기는 정해 두되 모니터가 바뀌면 다시 맞춘다.
+        self.resize(*WINDOW_SIZE)
+        self._screen_hooked = False
+        self._watch_focus = False      # 옮긴 직후 한동안 포커스 흐름을 로그에 남김 (진단용)
 
         # 말풍선 (위쪽 고정 영역, 아래 정렬)
         bubble_area = QWidget()
@@ -209,6 +225,8 @@ class CharacterWindow(QWidget):
         self.activateWindow()
         self.input.show()
         self.input.setFocus()
+        # 창이 막 앞으로 오는 중이면 첫 setFocus가 무시될 수 있어서 한 번 더
+        QTimer.singleShot(50, lambda: self.input.isVisible() and self.input.setFocus())
 
     def toggle_input(self) -> None:
         if self.input.isVisible():
@@ -266,6 +284,16 @@ class CharacterWindow(QWidget):
             return super().mouseReleaseEvent(event)
         if self._dragging:
             self._save_position()
+            self.resize(*WINDOW_SIZE)         # 끌다가 모니터 경계에서 크기가 틀어졌으면 되돌림
+            self.update()
+            self._watch_focus = True
+            log.info("방부를 옮김 (창 활성: %s, 입력창 보임: %s, 켜짐: %s)",
+                     self.isActiveWindow(), self.input.isVisible(), self.input.isEnabled())
+            # 옮긴 뒤에도 바로 입력할 수 있게 (모니터를 넘어가면 Windows가 키보드 입력을 놓칠 때가 있음)
+            self.raise_()
+            self.activateWindow()
+            if self.input.isVisible() and self.input.isEnabled():
+                self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         else:
             self.toggle_input()
         self._press_pos = None
@@ -281,6 +309,34 @@ class CharacterWindow(QWidget):
         else:
             g = QGuiApplication.primaryScreen().availableGeometry()
             self.move(*default_position(WINDOW_SIZE, (g.x(), g.y(), g.width(), g.height())))
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._screen_hooked and self.windowHandle() is not None:
+            self.windowHandle().screenChanged.connect(self._on_screen_changed)
+            # 진단: 옮긴 뒤 입력이 안 될 때 키보드가 어디로 가는지 (입력 내용은 남기지 않음)
+            QApplication.instance().focusChanged.connect(self._on_focus_changed)
+            self.input.textEdited.connect(self._on_typed)
+            self._screen_hooked = True
+
+    def _on_focus_changed(self, old, new) -> None:
+        if self._watch_focus and (old is self.input or new is self.input):
+            log.info("옮긴 뒤 입력창 포커스: %s → %s (창 활성: %s)", type(old).__name__ if old else "없음",
+                     type(new).__name__ if new else "없음", self.isActiveWindow())
+
+    def _on_typed(self, text: str) -> None:
+        if self._watch_focus:
+            log.info("옮긴 뒤 입력창이 글자를 받음 (%d글자)", len(text))
+            self._watch_focus = False
+
+    def _on_screen_changed(self, screen) -> None:
+        """다른 배율의 모니터로 넘어가면 크기를 다시 맞추고 전부 다시 그린다."""
+        log.info("화면 이동: %s (배율 %.2f)", screen.name() if screen else "?", screen.devicePixelRatio() if screen else 0)
+        self.resize(*WINDOW_SIZE)
+        self.update()
+        self.input.update()
+        if self.input.isVisible() and self.input.isEnabled():
+            self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _save_position(self) -> None:
         UiPrefs(x=self.x(), y=self.y()).save(self.prefs_path)

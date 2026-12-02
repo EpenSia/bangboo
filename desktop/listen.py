@@ -19,6 +19,8 @@ from logic_core.listen import ListenError, SpeechDetector, WhisperTranscriber, t
 from logic_core.logs import get_logger
 
 log = get_logger(__name__)
+MIC_RETRIES = 6          # 켜자마자 마이크가 안 보이면 2초 간격으로 다시 (약 12초)
+MIC_RETRY_MS = 2000
 
 _FORMATS = {
     QAudioFormat.SampleFormat.Int16: "int16",
@@ -54,6 +56,9 @@ class MicListener(QObject):
         self._text.connect(self.heard)
         self._activity.connect(self.activity)
         self._was_speaking = False
+        self._retries = 0
+        self._wanted = False               # 켜 달라고 했는지 (마이크가 나중에 꽂혀도 시작하려고)
+        self._devices: QMediaDevices | None = None
         self._state.connect(self._on_state)
 
     # ── 켜고 끄기 ──
@@ -62,8 +67,26 @@ class MicListener(QObject):
             return
         device = QMediaDevices.defaultAudioInput()
         if device.isNull():
-            self.failed.emit("마이크를 찾지 못했어요. 마이크가 연결돼 있는지 확인해 주세요.")
+            # Windows '기본 입력 장치'가 비어 있어도 연결된 마이크가 있으면 그걸 씀
+            inputs = [d for d in QMediaDevices.audioInputs() if not d.isNull()]
+            if inputs:
+                device = inputs[0]
+                log.info("기본 마이크가 없어서 '%s'을(를) 씀 (보이는 마이크: %s)",
+                         device.description(), ", ".join(d.description() for d in inputs))
+        if device.isNull():
+            # 방부가 막 켜졌을 때는 Windows가 아직 마이크 목록을 다 알려 주지 않았을 수 있음 → 잠시 뒤 다시,
+            # 그래도 없으면 마이크가 꽂히는 순간(목록이 바뀌면) 시작
+            if self._retries < MIC_RETRIES:
+                self._retries += 1
+                self.status.emit("마이크를 찾는 중이에요…")
+                QTimer.singleShot(MIC_RETRY_MS, self._retry_start)
+                return
+            self._watch_devices()
+            log.info("보이는 마이크가 하나도 없음 (Windows 소리 설정 → 입력 장치를 확인)")
+            self.failed.emit("마이크를 찾지 못했어요. Windows 소리 설정에서 입력 장치를 확인해 주세요. "
+                             "마이크가 연결되면 바로 듣기 시작할게요.")
             return
+        self._retries = 0
         fmt = QAudioFormat()
         fmt.setSampleRate(16000)
         fmt.setChannelCount(1)
@@ -90,7 +113,31 @@ class MicListener(QObject):
         log.info("음성 명령 듣기 시작 (%s, %dHz %dch %s)", device.description(), *self.fmt)
         self.status.emit("음성 인식 모델을 준비하고 있어요…" if not self.transcriber.ready else "듣고 있어요")
 
+    def _retry_start(self) -> None:
+        if self._wanted and not self.running:
+            self.start()
+
+    def _watch_devices(self) -> None:
+        if self._devices is None:
+            self._devices = QMediaDevices(self)
+            self._devices.audioInputsChanged.connect(self._on_devices_changed)
+
+    @Slot()
+    def _on_devices_changed(self) -> None:
+        if self._wanted and not self.running and (not QMediaDevices.defaultAudioInput().isNull()
+                                                  or QMediaDevices.audioInputs()):
+            log.info("마이크가 연결돼서 듣기 시작")
+            self._retries = 0
+            self.start()
+
+    def request_start(self) -> None:
+        """켜 달라는 요청: 마이크가 아직 없으면 생길 때까지 기다렸다가 시작."""
+        self._wanted = True
+        self._retries = 0
+        self.start()
+
     def stop(self) -> None:
+        self._wanted = False
         if not self.running:
             return
         self.running = False

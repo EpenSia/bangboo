@@ -425,7 +425,7 @@ class BangbooApp(QObject):
             self.mic.failed.connect(self._on_listen_failed)
             self.mic.activity.connect(self._on_listen_activity)
         self.mic.set_sensitivity(li.sensitivity)
-        self.mic.start()
+        self.mic.request_start()
 
     @Slot(str)
     def _on_listen_status(self, text: str) -> None:
@@ -586,6 +586,7 @@ class BangbooApp(QObject):
         self.window.set_busy(True)
         self._busy_since = time.monotonic()
         self._stack_dumped = False
+        log.info("대화 시작")                              # 내용은 남기지 않음 (시각만)
         example = make_example(self.core.profile.voice_pack())
         self.window.show_thinking(f"{example}…?" if example else "")
         self.talk_requested.emit(text)
@@ -607,17 +608,23 @@ class BangbooApp(QObject):
     @Slot(object)
     def _on_reply(self, reply) -> None:
         self.window.set_busy(False)
+        log.info("대답 도착 (%.1f초, 자막 %d글자)", time.monotonic() - self._busy_since, len(reply.subtitle or ""))
         if reply.tools_used:   # 무슨 도구를 썼는지만 기록 (대화 내용은 기록하지 않음)
             log.info("도구: %s", ", ".join(f"{u['name']}({'성공' if u['ok'] else '실패'})" for u in reply.tools_used))
         subtitle = reply.subtitle
         if self.debug and reply.tools_used:
             subtitle += "\n" + summarize_tools(reply.tools_used).strip()
-        self.window.say(reply.speech, subtitle, reply.emotion)
+        try:
+            self.window.say(reply.speech, subtitle, reply.emotion)
+        except Exception:      # 말풍선 표시에서 오류가 나도 '생각하는 중'에 갇히지 않게
+            log.exception("말풍선 표시 실패")
+            self.window.show_notice(subtitle or "대답을 표시하지 못했어요.")
         self._speak(reply.speech)                       # 대화 답도 목소리로
 
     @Slot(str)
     def _on_error(self, message: str) -> None:
         self.window.set_busy(False)
+        log.info("대답 실패 (%.1f초)", time.monotonic() - self._busy_since)
         info = describe_error(message)   # 크레딧 부족, 키 만료, 한도 초과 등을 알아듣기 쉽게
         log.warning("대화 오류: %s (%s)", info.kind, message.split(":", 1)[0])
         self._say(info.subtitle, info.emotion)
