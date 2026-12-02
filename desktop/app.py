@@ -71,6 +71,7 @@ from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
 from logic_core.browser import make_current_page_tool
+from logic_core.focus import FocusTimer, make_focus_tool, minutes_text, parse_focus_command, start_text
 from logic_core.clipboard import make_clipboard_tools
 from logic_core.screen import ScreenSettings, encode as encode_image, make_screen_tool
 from logic_core.webpage import WebSettings, make_read_page_tool
@@ -88,6 +89,7 @@ APP_HELP = [
     ("/general", "설정 창의 '일반' 탭 열기 (자동 실행, 모델, 예산, 알림 규칙)"),
     ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
+    ("/focus", "집중 모드: /focus 25 (25분+휴식 5분), /focus 50 10 4 (50분·10분 4번), /focus stop·pause·resume"),
     ("/mute", "목소리(소리) 켜기·끄기 (/voice: 설정 창의 '목소리' 탭)"),
     ("/listen", "음성 명령(\"방부야, ~해줘\") 켜기·끄기 (/mic: 설정 창의 '음성 명령' 탭)"),
     ("/notice", "먼저 말 걸기 시험 (조용한 시간과 상관없이 지금 기분으로 인사)"),
@@ -117,6 +119,7 @@ class BangbooApp(QObject):
     talk_requested = Signal(str)       # → 작업자 스레드의 TalkWorker.run
     settings_requested = Signal(str)   # 작업자 스레드(open_settings 도구) → UI 스레드 (열 탭 이름)
     mcp_status_changed = Signal()      # MCP 연결 스레드 → UI 스레드 (설정 탭 새로고침)
+    focus_changed = Signal()           # 작업자 스레드(focus_mode 도구) → UI 스레드 (표시·방해 금지 맞추기)
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -180,6 +183,11 @@ class BangbooApp(QObject):
         for tool in make_clipboard_tools(self.clipboard.read, self.clipboard.write, encode_image):
             tools.register(tool)
         self._register_web_read_tools()
+        # 집중 모드 (뽀모도로): 집중하는 동안 방해 금지, 끝나면 알림
+        self.focus = FocusTimer()
+        self._focus_key = None
+        tools.register(make_focus_tool(self.focus, on_start=self._dnd_now, on_change=self.focus_changed.emit))
+        self.focus_changed.connect(self._sync_focus)
         # MCP 서버: 다른 프로그램의 도구 (연결은 켜고 조금 뒤 배경에서)
         self.mcp = McpManager(lambda: self.settings.mcp, tools, SecretStore(),
                               on_change=self.mcp_status_changed.emit)
@@ -248,6 +256,11 @@ class BangbooApp(QObject):
         self.reminder_timer.timeout.connect(self._check_reminders)
         self.reminder_timer.start(15_000)
         QTimer.singleShot(10_000, self._check_reminders)   # 꺼져 있던 동안 놓친 알림 (첫 인사 뒤)
+        # ── 집중 모드: 1초마다 남은 시간 표시, 단계가 끝나면 알림 ──
+        self.focus_timer = QTimer(self)
+        self.focus_timer.timeout.connect(self._tick_focus)
+        self.focus_timer.start(1_000)
+        self._sync_focus()                                  # 껐다 켰을 때 이어지는 집중 모드
 
         # ── 임시 파일 자동 정리: 1시간마다 '할 때가 됐는지' 확인 (설정에서 켰을 때만) ──
         self.cleaner = AutoCleaner(lambda: self.settings.cleanup, self._save_cleanup)
@@ -714,6 +727,9 @@ class BangbooApp(QObject):
         if cmd == "/dnd":
             self._toggle_dnd()
             return
+        if cmd in ("/focus", "/집중"):
+            self._focus_command(text)
+            return
         if cmd == "/mute":
             self._toggle_voice()
             return
@@ -754,6 +770,7 @@ class BangbooApp(QObject):
         return [
             ("말 걸기", self.window.open_input),
             ("빠른 부탁", [(label, (lambda *_, t=text: self._quick(t))) for label, text in QUICK_ACTIONS]),
+            self._focus_menu(),
             ("보이기 / 숨기기", self._toggle_window),
             ("상태 보기", self._show_state),
             ("설정", lambda: self.open_settings()),
@@ -860,6 +877,98 @@ class BangbooApp(QObject):
         if not is_fullscreen_app_active():
             self.cleaner.run_if_due()
 
+    # ── 집중 모드 ─────────────────────────────────────────
+    def _dnd_now(self) -> bool:
+        return bool(getattr(self, "notices", None) and self.notices.do_not_disturb)
+
+    def _set_dnd(self, on: bool) -> None:
+        if getattr(self, "notices", None) is not None and self.notices.do_not_disturb != on:
+            self.notices.set_do_not_disturb(on)
+
+    @Slot()
+    def _tick_focus(self) -> None:
+        if not self.focus.active:
+            if self._focus_key is not None:
+                self._sync_focus()
+            return
+        if not self.window.busy:                 # 대답을 만드는 중이면 끝난 뒤에 (말풍선이 겹치지 않게)
+            for event in self.focus.poll():
+                log.info("집중 모드: %s", event.kind)
+                self.tray.showMessage(f"🍅 {self.core.profile.name}", event.text)
+                self.window.show()
+                self.window.raise_()
+                self._say(event.text, "excited" if event.kind == "done" else "happy", alarm=True)
+        self._sync_focus()
+
+    @Slot()
+    def _sync_focus(self) -> None:
+        """남은 시간 표시 + 단계가 바뀌었을 때만 방해 금지 맞추기 (중간에 주인이 직접 바꾼 건 그대로 둠)."""
+        badge = self.focus.badge()
+        self.window.set_badge(badge)
+        key = self.focus.phase_key()
+        if key == self._focus_key:
+            return
+        self._focus_key = key
+        session = self.focus.session
+        if session is not None and session.phase == "focus":
+            self._set_dnd(True)
+        elif session is not None:                         # 쉬는 시간: 켜기 전 상태로
+            self._set_dnd(bool(session.dnd_before))
+        else:
+            restore = self.focus.take_dnd_restore()
+            if restore is not None:
+                self._set_dnd(restore)
+        name = self.core.profile.name
+        self.tray.setToolTip(f"{name} (v{__version__})" + (f" — {badge}" if badge else ""))
+        self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))
+
+    def _focus_menu(self):
+        if not self.focus.active:
+            return ("집중 모드 (25분)", lambda *_: self._focus_command("/focus 25"))
+        paused = self.focus.session is not None and self.focus.session.paused_left is not None
+        return ("집중 모드", [
+            ("다시 시작" if paused else "잠깐 멈추기", lambda *_: self._focus_command("/focus resume" if paused else "/focus pause")),
+            ("5분 더", lambda *_: self._focus_extend(5)),
+            ("지금 상태", lambda *_: self._focus_command("/focus")),
+            ("끝내기", lambda *_: self._focus_command("/focus stop")),
+        ])
+
+    def _focus_extend(self, minutes: int) -> None:
+        try:
+            self.focus.extend(minutes)
+        except Exception as e:
+            self.window.show_notice(str(e))
+            return
+        self._sync_focus()
+        self.window.show_notice(f"{minutes}분 늘렸어요. {self.focus.status_text()}")
+
+    def _focus_command(self, text: str) -> None:
+        """/focus 명령과 메뉴: LLM 없이 바로 (API 비용 없음)."""
+        try:
+            cmd = parse_focus_command(text)
+            if cmd.action == "start":
+                session = self.focus.start(cmd.minutes, cmd.break_minutes, cmd.rounds, dnd_before=self._dnd_now())
+                message, emotion = start_text(session), "happy"
+            elif cmd.action == "stop":
+                done, _ = self.focus.stop()
+                message = f"집중 모드를 끝냈어요. 이번에 {minutes_text(done)} 집중했어요." if done else "집중 모드를 끝냈어요."
+                emotion = "neutral"
+            elif cmd.action == "pause":
+                self.focus.pause()
+                message, emotion = f"잠깐 멈췄어요. {self.focus.status_text()}", "neutral"
+            elif cmd.action == "resume":
+                self.focus.resume()
+                message, emotion = f"다시 시작해요! {self.focus.status_text()}", "happy"
+            else:
+                self.window.show_notice(self.focus.status_text())
+                return
+        except Exception as e:                    # ValueError(사용법), ToolError(이미 집중 중 등)
+            self.window.show_notice(str(e))
+            return
+        self._sync_focus()
+        self.window.show()
+        self._say(message, emotion)
+
     def _toggle_dnd(self) -> None:
         on = not self.notices.do_not_disturb
         self.notices.set_do_not_disturb(on)
@@ -879,6 +988,7 @@ class BangbooApp(QObject):
         log.info("방부 종료")
         self.notice_timer.stop()
         self.reminder_timer.stop()
+        self.focus_timer.stop()
         self.voice.stop()
         if self.mic is not None:
             self.mic.stop()

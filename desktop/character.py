@@ -28,6 +28,8 @@ BUBBLE_AREA_HEIGHT = 180
 INPUT_AREA_HEIGHT = 36
 DRAG_THRESHOLD = 5   # 이만큼 이상 움직여야 '끌기', 아니면 '클릭'
 
+BADGE_STYLE = ("QLabel { background: #2F5E5A; color: #FFFDF5; border-radius: 9px; padding: 2px 7px; "
+               "font-size: 12px; font-weight: bold; }")
 BUBBLE_STYLE = """
 QLabel {
     background: #FFFDF5; border: 2px solid #2F5E5A; border-radius: 14px;
@@ -139,6 +141,11 @@ class CharacterWindow(QWidget):
         self.character.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.character.setCursor(Qt.CursorShape.PointingHandCursor)
         self.character.setToolTip("클릭: 말 걸기 / 끌기: 옮기기 / 우클릭: 메뉴")
+        # 집중 모드 남은 시간 ('🍅 24:59') — 캐릭터 위에 겹쳐 그림 (배치에 영향 없음)
+        self.badge = QLabel(self.character)
+        self.badge.setStyleSheet(BADGE_STYLE)
+        self.badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.badge.hide()
 
         # 입력창 (아래 고정 영역)
         input_area = QWidget()
@@ -200,6 +207,20 @@ class CharacterWindow(QWidget):
             self._movie = None
 
     # ── 말풍선 ────────────────────────────────────────────
+    def set_badge(self, text: str) -> None:
+        """캐릭터 왼쪽 위의 작은 표시. 빈 글이면 숨김."""
+        if not text:
+            if self.badge.isVisible():
+                self.badge.hide()
+            return
+        if self.badge.text() != text:
+            self.badge.setText(text)
+            self.badge.adjustSize()
+        if not self.badge.isVisible():
+            self.badge.move(0, 0)
+            self.badge.show()
+            self.badge.raise_()
+
     def say(self, speech: str, subtitle: str, emotion: str | None = None) -> None:
         if emotion:
             self.set_emotion(emotion)
