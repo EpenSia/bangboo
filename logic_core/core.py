@@ -232,7 +232,7 @@ class LogicCore:
         # 앞부분(캐릭터·규칙)은 잘 안 바뀌어서 캐시로 재사용, 뒷부분(시각·상태·기억)은 매번 새로
         static = "\n\n".join([build_persona(self.profile), TOOL_RULES, OUTPUT_RULES])
         dynamic = "\n\n".join([
-            f"[지금 시각] {now:%Y-%m-%d %H:%M}",
+            f"[지금 시각] {now:%Y-%m-%d %H:%M} ({'월화수목금토일'[now.weekday()]}요일)",
             self.state.to_prompt(),
             self.memory.to_prompt(user_text, now=now),
         ])

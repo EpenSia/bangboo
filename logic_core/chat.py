@@ -5,6 +5,7 @@
 명령어: /help 도움말, /state 상태 보기, /memory 기억 보기, /tools 능력 목록, /energy 에너지 보기·충전, /debug 디버그 켜기·끄기, /quit 종료
 """
 
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -26,17 +27,22 @@ from logic_core.persona import with_subject_josa
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
 from logic_core.rag.index import DocumentIndex
 from logic_core.speech import make_speech
+from logic_core.reminders import ReminderStore, alarm_text, make_reminder_tools
 from logic_core.settings import Settings
 from logic_core.tools import ToolRegistry
 
 
-def build_tools(settings: Settings, writer: Writer | None = None) -> ToolRegistry:
+def build_tools(settings: Settings, writer: Writer | None = None,
+                reminders: ReminderStore | None = None) -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(make_weather_tool(settings))
     registry.register(make_launch_tool(settings.apps))   # 등록된 앱이 없으면 건너뜀
     registry.register(make_cleanup_tool(lambda: settings.cleanup.min_age_days))   # 임시 파일 정리 (승인 필수)
     registry.register(make_memory_tool())                                         # RAM 현황
     refresh_web_tools(registry, settings, writer)
+    if reminders is not None:                                                     # 일정·알림
+        for tool in make_reminder_tools(reminders):
+            registry.register(tool)
     return registry
 
 
@@ -74,7 +80,8 @@ def main() -> None:
     setup_logging()
     settings = Settings.load()
     usage = UsageTracker()
-    tools = build_tools(settings, writer=llm_writer(lambda: core.llm))   # core는 아래에서 만들어짐
+    reminders = ReminderStore()
+    tools = build_tools(settings, writer=llm_writer(lambda: core.llm), reminders=reminders)   # core는 아래에서 만들어짐
     # 문서 검색 (설정 창에서 켜고 폴더를 등록했을 때만). 방부 자신의 data 폴더는 읽지 않음
     doc_index = DocumentIndex()
     indexer = RagIndexer(doc_index, lambda: settings.rag, exclude=[Path("data")])
@@ -91,7 +98,13 @@ def main() -> None:
     debug = False
 
     print(f"{with_subject_josa(name)} 깨어났어요! (명령어는 /help)\n")
+    def ring_reminders() -> None:
+        # 터미널은 입력을 기다리는 동안 끼어들 수 없어서, 입력 앞뒤로 확인함
+        for due in reminders.pop_due():
+            print(f"{name} > ⏰ {alarm_text(due, datetime.now())}")
+
     while True:
+        ring_reminders()
         try:
             text = input("나 > ").strip()
         except (EOFError, KeyboardInterrupt):

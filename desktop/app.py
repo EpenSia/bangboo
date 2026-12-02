@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 from datetime import date, datetime
 
@@ -30,7 +31,9 @@ from desktop.ui_logic import (
     find_character_image,
     needs_dialog,
     settings_target,
+    voice_toggle,
 )
+from desktop.voice import VoicePlayer
 from desktop.worker import ApprovalBridge, TalkWorker
 from logic_core.abilities.apps import make_launch_tool
 from logic_core.chat import build_tools, llm_writer, refresh_web_tools
@@ -41,6 +44,7 @@ from logic_core.keystore import KeyStore, resolve_api_key
 from logic_core.logs import get_logger, setup_logging
 from logic_core.paths import own_paths, prepare_user_dir
 from logic_core.persona import CharacterProfile, make_example
+from logic_core.reminders import DueReminder, ReminderStore, alarm_text
 from logic_core.settings import Settings
 from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
 from logic_core.abilities.weather import get_weather
@@ -60,6 +64,7 @@ from logic_core.version import __version__
 log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.tools import Tool
+from logic_core.tts import EdgeEngine, Synthesizer, WindowsEngine, make_request, should_speak, warmup_texts
 
 # 상주 앱에서만 쓰는 명령 (공통 명령은 logic_core/commands.py)
 APP_HELP = [
@@ -72,6 +77,7 @@ APP_HELP = [
     ("/general", "설정 창의 '일반' 탭 열기 (자동 실행, 모델, 예산, 알림 규칙)"),
     ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
+    ("/mute", "목소리(소리) 켜기·끄기 (/voice: 설정 창의 '목소리' 탭)"),
     ("/notice", "먼저 말 걸기 시험 (조용한 시간과 상관없이 지금 기분으로 인사)"),
     ("/debug", "말풍선에 사용한 도구 표시 켜기·끄기"),
     ("/hide", "방부 숨기기 (트레이 아이콘으로 다시 보기)"),
@@ -119,7 +125,17 @@ class BangbooApp(QObject):
         # ── 로직코어 준비 ──
         self.settings = Settings.load()
         self.usage = UsageTracker()
-        tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm))
+        # ── 목소리: 말소리('웅나나!')를 소리로 (만든 소리는 data/tts_cache에 보관) ──
+        self.synth = Synthesizer(log=log.info)
+        self.voice = VoicePlayer(self.synth, self)
+        self.voice.set_volume(self.settings.tts.volume)
+        # 말소리 미리 만들기: 설정을 바꾸는 중(슬라이더 등)에는 기다렸다가 멈춘 뒤 한 번만
+        self._warm_timer = QTimer(self)
+        self._warm_timer.setSingleShot(True)
+        self._warm_timer.timeout.connect(self._warm_voice)
+        self._warm_timer.start(20_000)                 # 켜고 조금 뒤 (첫 인사·키 확인과 겹치지 않게)
+        self.reminders = ReminderStore()                                     # 일정·알림 (data/reminders.json)
+        tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm), reminders=self.reminders)
         tools.register(make_usage_tool(self.usage, lambda: self.settings.general.budget_usd))
         tools.register(self._open_settings_tool())
         register_security_tools(tools, self.scanner, self.defender)
@@ -183,6 +199,12 @@ class BangbooApp(QObject):
         self.notice_timer.timeout.connect(self._check_notices)
         self.notice_timer.start(60_000)
         QTimer.singleShot(8_000, self._check_notices)   # 첫 인사가 끝난 뒤 한 번
+
+        # ── 일정·알림: 주인이 부탁한 알림이라 15초마다 확인하고, 조용한 시간·방해 금지·게임 중에도 울림 ──
+        self.reminder_timer = QTimer(self)
+        self.reminder_timer.timeout.connect(self._check_reminders)
+        self.reminder_timer.start(15_000)
+        QTimer.singleShot(10_000, self._check_reminders)   # 꺼져 있던 동안 놓친 알림 (첫 인사 뒤)
 
         # ── 임시 파일 자동 정리: 1시간마다 '할 때가 됐는지' 확인 (설정에서 켰을 때만) ──
         self.cleaner = AutoCleaner(lambda: self.settings.cleanup, self._save_cleanup)
@@ -267,7 +289,13 @@ class BangbooApp(QObject):
             self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
                                                   first_run=first_run, defender=self.defender,
                                                   index=self.doc_index, indexer_running=lambda: self.indexer.running,
-                                                  usage=self.usage)
+                                                  usage=self.usage, list_voices=WindowsEngine().voices,
+                                                  list_edge_voices=EdgeEngine().voices)
+            self.settings_dialog.tts_changed.connect(self._on_tts_changed)
+            self.settings_dialog.voice_preview_requested.connect(self._preview_voice)
+            self.settings_dialog.voice_cache_clear_requested.connect(self._clear_voice_cache)
+            if self.settings_dialog.voice_tab is not None:
+                self.voice.finished.connect(self.settings_dialog.voice_tab.show_result)
             self.settings_dialog.rag_changed.connect(self._on_rag_changed)
             self.settings_dialog.general_changed.connect(self._on_general_changed)
             self.settings_dialog.reindex_requested.connect(self.indexer.reindex_now)
@@ -283,6 +311,7 @@ class BangbooApp(QObject):
     @Slot(object)
     def _on_profile_changed(self, profile: CharacterProfile) -> None:
         self.core.profile = profile   # 다음 대화부터 새 이름·성격·말소리
+        self._warm_timer.start(3_000)  # 말소리가 바뀌었으면 새 소리를 미리 만듦
         self.tray.setToolTip(profile.name)
         self._say(f"이제 '{profile.name}'(으)로 이렇게 말할게요!", "happy")
 
@@ -322,15 +351,100 @@ class BangbooApp(QObject):
         self._say("새 모습 어때요?", "happy")
 
     # ── 말하기 ────────────────────────────────────────────
-    def _say(self, subtitle: str, emotion: str) -> None:
-        """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이)."""
+    def _say(self, subtitle: str, emotion: str, alarm: bool = False) -> None:
+        """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이). 목소리를 켰으면 소리도."""
         pack = self.core.profile.voice_pack()
-        self.window.say(make_speech(subtitle, emotion, pack), subtitle, emotion)
+        speech = make_speech(subtitle, emotion, pack)
+        self.window.say(speech, subtitle, emotion)
+        self._speak(speech, alarm)
+
+    def _speak(self, speech: str, alarm: bool = False) -> None:
+        """말풍선에 띄운 말소리를 목소리로 (켜져 있고, 지금 소리 내도 될 때만). 모든 말풍선이 여기를 거친다."""
+        tts = self.settings.tts
+        if not tts.enabled:
+            return
+        pack = self.core.profile.voice_pack()
+        dnd = bool(getattr(self, "notices", None) and self.notices.do_not_disturb)
+        fullscreen = tts.mute_fullscreen and not alarm and is_fullscreen_app_active()
+        if should_speak(tts, fullscreen=fullscreen, dnd=dnd, alarm=alarm):
+            self.voice.speak(make_request(speech, pack.id, tts), late_ok=alarm)
+        else:
+            self.voice.stop()
+
+    # ── 목소리 설정 ───────────────────────────────────────
+    def _warm_voice(self) -> None:
+        """'짧게' 모드에서 나올 말소리(20~30개)를 배경에서 미리 만들어 둔다 → 처음부터 바로 들림.
+        설정이 또 바뀌면 이전 미리 만들기는 멈춘다."""
+        tts = self.settings.tts
+        self._warm_gen = getattr(self, "_warm_gen", 0) + 1
+        if not tts.enabled or tts.length != "short":
+            return
+        pack = self.core.profile.voice_pack()
+        reqs = [r for r in (make_request(t, pack.id, tts) for t in warmup_texts(pack)) if r is not None]
+        gen = self._warm_gen
+
+        def run() -> None:
+            made = self.synth.warm(reqs, cancelled=lambda: gen != self._warm_gen)
+            if made:
+                log.info("말소리 %d개를 미리 만들어 둠", made)
+        threading.Thread(target=run, name="bangboo-tts-warm", daemon=True).start()
+
+    @Slot()
+    def _on_tts_changed(self) -> None:
+        tts = self.settings.tts
+        self.voice.set_volume(tts.volume)
+        self._warm_gen = getattr(self, "_warm_gen", 0) + 1   # 하던 미리 만들기는 멈추고
+        self._warm_timer.start(3_000)                         # 3초 동안 더 안 바뀌면 새로 시작
+        if not tts.enabled:
+            self.voice.stop()
+        self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))
+        log.info("목소리 설정 변경: %s, %s", "켜짐" if tts.enabled else "꺼짐", tts.engine)
+
+    @Slot()
+    def _preview_voice(self) -> None:
+        """설정 창 '미리 듣기': 켜져 있지 않아도, 전체 화면이어도 들려줌."""
+        pack = self.core.profile.voice_pack()
+        if pack.silent:
+            if self.settings_dialog and self.settings_dialog.voice_tab:
+                self.settings_dialog.voice_tab.show_result(False, "지금 캐릭터는 말소리가 없어요 ('캐릭터' 탭에서 말소리를 골라 주세요).")
+            return
+        subtitle = "안녕하세요! 이렇게 말할게요."
+        speech = make_speech(subtitle, "happy", pack)
+        self.window.say(speech, subtitle, "happy")
+        self.voice.set_volume(max(self.settings.tts.volume, 10))
+        self.voice.speak(make_request(speech, pack.id, self.settings.tts), late_ok=True)
+
+    @Slot()
+    def _clear_voice_cache(self) -> None:
+        n = self.synth.clear()
+        if self.settings_dialog and self.settings_dialog.voice_tab:
+            self.settings_dialog.voice_tab.status.setText(f"저장된 소리 {n}개를 지웠어요.")
+
+    def _toggle_voice(self) -> None:
+        tts = self.settings.tts
+        tts.enabled = not tts.enabled
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            tts.enabled = not tts.enabled
+            self.window.show_notice(str(e))
+            return
+        self._on_tts_changed()
+        if self.settings_dialog and self.settings_dialog.voice_tab:
+            self.settings_dialog.voice_tab._fill()
+        self._say("목소리를 켰어요!" if tts.enabled else "목소리를 껐어요. 말풍선으로만 말할게요.", "happy")
 
     # ── 대화 ──────────────────────────────────────────────
     @Slot(str)
     def _on_message(self, text: str) -> None:
         # "설정창 켜줘", "/option" 등: LLM 없이 바로 처리 (키가 잘못됐을 때도 열려야 함)
+        want_voice = voice_toggle(text)                 # "목소리 켜줘", "소리 꺼줘"
+        if want_voice is not None:
+            if want_voice != self.settings.tts.enabled:
+                self._toggle_voice()
+            else:
+                self._say("이미 목소리를 켜 두었어요!" if want_voice else "이미 목소리를 꺼 두었어요.", "happy")
+            return
         target = settings_target(text)
         if target is not None:
             self.open_settings(target)
@@ -359,6 +473,7 @@ class BangbooApp(QObject):
         if self.debug and reply.tools_used:
             subtitle += "\n" + summarize_tools(reply.tools_used).strip()
         self.window.say(reply.speech, subtitle, reply.emotion)
+        self._speak(reply.speech)                       # 대화 답도 목소리로
 
     @Slot(str)
     def _on_error(self, message: str) -> None:
@@ -393,6 +508,9 @@ class BangbooApp(QObject):
             return
         if cmd == "/dnd":
             self._toggle_dnd()
+            return
+        if cmd == "/mute":
+            self._toggle_voice()
             return
         if cmd == "/debug":
             self.debug = not self.debug
@@ -431,6 +549,7 @@ class BangbooApp(QObject):
             ("상태 보기", self._show_state),
             ("설정", lambda: self.open_settings()),
             ("방해 금지 끄기" if dnd else "방해 금지 켜기", self._toggle_dnd),
+            ("목소리 끄기" if self.settings.tts.enabled else "목소리 켜기", self._toggle_voice),
             ("-", None),
             ("종료", self.quit),
         ]
@@ -467,6 +586,28 @@ class BangbooApp(QObject):
         busy = self.window.busy or is_fullscreen_app_active()
         for notice in self.notices.poll(busy=busy):
             self._deliver(notice)
+
+    @Slot()
+    def _check_reminders(self) -> None:
+        if self.window.busy:      # 대답을 만드는 중이면 끝난 뒤에 (말풍선이 겹치지 않게)
+            return
+        due = self.reminders.pop_due()
+        if due:
+            self._ring(due)
+
+    def _ring(self, due: list[DueReminder]) -> None:
+        now = datetime.now()
+        texts = [alarm_text(d, now) for d in due]
+        log.info("일정 알림 %d개", len(due))
+        # 게임·전체 화면이어도 보이게 트레이 알림을 항상 함께 띄움
+        for text in texts:
+            self.tray.showMessage(f"⏰ {self.core.profile.name}", text)
+        self.window.show()
+        self.window.raise_()
+        if len(texts) == 1:
+            self._say(texts[0], "excited", alarm=True)
+        else:
+            self._say(f"알림이 {len(texts)}개 있어요! " + " / ".join(d.reminder.message for d in due), "excited", alarm=True)
 
     def _current_state(self):
         """트리거가 볼 지금 상태 (흐른 시간을 반영해서)."""
@@ -519,6 +660,8 @@ class BangbooApp(QObject):
     def quit(self) -> None:
         log.info("방부 종료")
         self.notice_timer.stop()
+        self.reminder_timer.stop()
+        self.voice.stop()
         self.cleanup_timer.stop()
         self.scan_loop.stop()
         self.indexer.stop()

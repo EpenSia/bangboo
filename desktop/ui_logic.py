@@ -122,9 +122,10 @@ TAB_SECURITY = "보안"
 TAB_CLEANUP = "청소"
 TAB_RAG = "문서 검색"
 TAB_GENERAL = "일반"
+TAB_VOICE = "목소리"
 
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
-TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL}   # 특정 탭을 바로 여는 명령
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE}   # 특정 탭을 바로 여는 명령
 
 _SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
 _SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
@@ -136,8 +137,10 @@ _SETTINGS_PATTERN = re.compile(
 )
 
 # 특정 탭을 바로 여는 말: "말투 고양이로 바꿔줘", "외형 바꾸고 싶어", "API 키 변경할래"
-_CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여)"
+_CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여|줄여|줄이|키워|키우|높여|낮춰)"
 _TAB_NOUNS = [
+    # 목소리(TTS) 탭: "음성 설정 열어줘", "소리 크기 바꿔줘", "목소리 크기 줄여줘" ('목소리 바꿔줘'는 말소리라 캐릭터 탭)
+    (TAB_VOICE, r"(?:음성|tts|볼륨|소리\s*크기|목소리\s*(?:크기|볼륨|높이|빠르기|설정))"),
     (TAB_APPEARANCE, r"(?:외형|겉모습|스킨|캐릭터\s*(?:그림|이미지|모습))"),
     (TAB_CHARACTER, r"(?:목소리|말투|말소리|울음소리|캐릭터|성격)"),
     (TAB_API, r"(?:api\s*키|api\s*key|에이피아이\s*키)"),
@@ -185,6 +188,17 @@ _TAB_PATTERNS.append((TAB_GENERAL, re.compile(
 _TAB_PATTERNS.append((TAB_APPS, re.compile(
     r"(?:앱|어플|프로그램)\s*(?:목록|등록|추가|관리)\S*\s*(?:좀\s*)?(?:해|하|할|열|켜|띄|보여|싶)",
 )))
+
+
+_VOICE_TOGGLE = re.compile(r"^(?:목소리|소리|음성|tts)\s*(?:를|좀)?\s*(?:좀\s*)?(켜|꺼|끄|켤|끌)", re.IGNORECASE)
+
+
+def voice_toggle(text: str) -> bool | None:
+    """'목소리 켜줘' → True, '소리 꺼줘' → False, 그 밖에는 None (LLM을 거치지 않고 바로 처리)."""
+    m = _VOICE_TOGGLE.match(text.strip())
+    if not m:
+        return None
+    return m.group(1) in ("켜", "켤")
 
 
 def settings_target(text: str) -> str | None:

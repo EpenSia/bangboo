@@ -46,6 +46,7 @@ COMMON_HELP = [
     ("/memory", "방부가 기억하는 것 보기"),
     ("/tools", "방부가 할 수 있는 일 보기"),
     ("/energy", "에너지 보기 (테스트용 충전: /energy charge full, /energy charge 50%)"),
+    ("/reminders", "등록된 알림 보기 (지우기: /reminders cancel r1)"),
 ]
 
 
@@ -100,5 +101,23 @@ def handle_command(core, text: str, extra_help: list[tuple[str, str]] | None = N
         core.save()
         return f"에너지를 {level:g}%로 맞췄어요.\n{core.state.to_prompt()}"
 
+    if cmd in ("/reminders", "/알림"):
+        return reminders_command(core, text)
+
     # 오타 난 명령이 LLM으로 넘어가 API 비용을 쓰지 않도록 여기서 막음
     return f"'{text}'은(는) 모르는 명령이에요.\n\n{help_text(extra_help)}"
+
+
+def reminders_command(core, text: str) -> str:
+    """/reminders, /reminders cancel r1 — LLM을 거치지 않고 알림 도구를 바로 씀 (비용 없음)."""
+    parts = text.split()
+    if core.tools.get("list_reminders") is None:
+        return "알림 기능이 꺼져 있어요."
+    if len(parts) == 1:
+        return core.tools.get("list_reminders").func({})
+    if len(parts) == 3 and parts[1].lower() in ("cancel", "삭제", "취소"):
+        try:
+            return core.tools.get("cancel_reminder").func({"id": parts[2]})
+        except Exception as e:   # ToolError
+            return str(e)
+    return "사용법: /reminders  또는  /reminders cancel r1\n알림 등록은 말로 해 주세요. (예: '30분 뒤에 물 마시라고 알려줘')"

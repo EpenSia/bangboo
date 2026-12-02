@@ -108,3 +108,21 @@ def test_wants_settings(text):
 ])
 def test_not_settings(text):
     assert not wants_settings(text)
+
+
+# ── 목소리(TTS) 탭·켜고 끄기 ─────────────────────────
+def test_voice_tab_intents():
+    from desktop.ui_logic import TAB_CHARACTER, TAB_VOICE, settings_target
+    for text in ("음성 설정 열어줘", "소리 크기 바꿔줘", "목소리 크기 줄여줘", "볼륨 키워줘", "/voice", "/tts"):
+        assert settings_target(text) == TAB_VOICE, text
+    assert settings_target("목소리 바꿔줘") == TAB_CHARACTER          # 말소리(웅나·냐옹) 바꾸기는 캐릭터 탭
+
+
+def test_voice_toggle():
+    from desktop.ui_logic import voice_toggle
+    assert voice_toggle("목소리 켜줘") is True
+    assert voice_toggle("소리 꺼줘") is False
+    assert voice_toggle("음성 좀 꺼줘") is False
+    assert voice_toggle("TTS 켜") is True
+    assert voice_toggle("목소리 바꿔줘") is None
+    assert voice_toggle("유튜브 소리 꺼줘") is None                    # 문장 맨 앞이 아니면 다른 얘기

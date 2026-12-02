@@ -37,6 +37,22 @@ def test_log_file_and_key_redaction(tmp_path):
     sys.excepthook = sys.__excepthook__
 
 
+def test_log_number_formats_still_work(tmp_path, capsys):
+    """키 가리기 필터가 숫자를 글자로 바꾸면 '%d', '%.2f'가 깨져서 'Logging error'가 남."""
+    path = setup_logging(tmp_path / "logs")
+    log = get_logger("test")
+    log.info("말소리 %d개, 예산 %.2f, 이름 %s", 18, 3.5, "웅나")
+    log.info("오류 객체 %s", ValueError("sk-ant-secret123 가 섞임"))
+    log.info("이름 붙인 인자 %(n)d개", {"n": 3})
+    for h in logging.getLogger("bangboo").handlers:
+        h.flush()
+    text = path.read_text(encoding="utf-8")
+    assert "말소리 18개, 예산 3.50, 이름 웅나" in text and "이름 붙인 인자 3개" in text
+    assert "secret123" not in text
+    assert "Logging error" not in capsys.readouterr().err
+    sys.excepthook = sys.__excepthook__
+
+
 def test_setup_twice_does_not_duplicate(tmp_path):
     setup_logging(tmp_path / "logs")
     setup_logging(tmp_path / "logs")

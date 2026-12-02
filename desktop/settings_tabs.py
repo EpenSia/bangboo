@@ -38,6 +38,7 @@ from logic_core.persona import MAX_DESCRIPTION_LEN, MAX_NAME_LEN, PRESETS, Chara
 from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
+from logic_core.tts import DEFAULT_EDGE_VOICE, EDGE_VOICES, ENGINES, LENGTHS
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
 from logic_core.version import __version__
 
@@ -1513,3 +1514,215 @@ class GeneralTab(QWidget):
             default_opener(folder.resolve())
         except OSError as e:
             QMessageBox.warning(self, "방부", f"폴더를 열지 못했어요: {e}")
+
+
+# ── 목소리 (TTS) ─────────────────────────────────────────
+class VoiceTab(QWidget):
+    """말소리('웅나나!')를 실제 소리로. 뜻(자막)은 읽지 않음."""
+    tts_changed = Signal()
+    preview_requested = Signal()
+    cache_clear_requested = Signal()
+
+    def __init__(self, settings: Settings, list_windows_voices: Callable[[], list[tuple[str, bool]]],
+                 list_edge_voices: Callable[[], list[tuple[str, str]]] | None = None):
+        super().__init__()
+        self.settings = settings
+        self.list_windows_voices = list_windows_voices
+        self.list_edge_voices = list_edge_voices
+        self._voices_loaded = False              # 지금 엔진의 목록을 불러왔는지
+        self._windows_voices: list[tuple[str, bool]] | None = None
+        self._edge_voices: list[tuple[str, str]] | None = None   # Edge에서 받은 목록 (못 받으면 기본 3개)
+
+        self.enabled = QCheckBox("말소리를 소리로 내기 (웅나나!, 냐옹 …)")
+        note = QLabel("뜻(한국어 자막)은 읽지 않고 말풍선으로만 보여 줘요. "
+                      "Edge 음성을 써도 바깥으로 나가는 건 '웅나나!' 같은 말소리뿐이에요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        self.engine = QComboBox()
+        for key, label in ENGINES.items():
+            self.engine.addItem(label, key)
+        self.voice = QComboBox()
+        self.refresh_voices = QPushButton("목록 새로고침")
+        self.refresh_voices.clicked.connect(lambda: self._load_voices(force=True))
+        voice_row = QHBoxLayout()
+        voice_row.addWidget(self.voice, 1)
+        voice_row.addWidget(self.refresh_voices)
+        self.voice_note = QLabel()
+        self.voice_note.setWordWrap(True)
+        self.voice_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        self.length = QComboBox()
+        for key, label in LENGTHS.items():
+            self.length.addItem(label, key)
+        self.volume = self._slider(0, 100)
+        self.pitch = self._slider(-50, 50)
+        self.speed = self._slider(-50, 50)
+        self.mute_fullscreen = QCheckBox("게임·영상 같은 전체 화면일 때는 소리 끄기")
+        self.mute_dnd = QCheckBox("방해 금지일 때는 소리 끄기")
+        alarm_note = QLabel("일정 알림(⏰)은 부탁하신 거라 이때도 소리를 내요.")
+        alarm_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        self.preview = QPushButton("미리 듣기")
+        self.preview.clicked.connect(self.preview_requested)
+        clear = QPushButton("저장된 소리 지우기")
+        clear.setToolTip("만든 소리는 다시 쓰려고 data\\tts_cache에 보관해요. 소리가 이상하면 지워 보세요.")
+        clear.clicked.connect(self.cache_clear_requested)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+
+        form = QFormLayout()
+        form.addRow("", self.enabled)
+        form.addRow("", note)
+        form.addRow("엔진", self.engine)
+        form.addRow("음성", voice_row)
+        form.addRow("", self.voice_note)
+        form.addRow("길이", self.length)
+        form.addRow("크기", self.volume)
+        form.addRow("높이", self.pitch)
+        form.addRow("빠르기", self.speed)
+        form.addRow("", self.mute_fullscreen)
+        form.addRow("", self.mute_dnd)
+        form.addRow("", alarm_note)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self.preview)
+        buttons.addWidget(clear)
+        buttons.addStretch()
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(buttons)
+        layout.addWidget(self.status)
+        layout.addStretch()
+
+        self._fill()
+        self.enabled.toggled.connect(self._save)
+        self.engine.activated.connect(self._on_engine)
+        self.voice.activated.connect(self._save)
+        self.length.activated.connect(self._save)
+        for s in (self.volume, self.pitch, self.speed):
+            s.sliderReleased.connect(self._save)                     # 끌다가 놓을 때
+            s.valueChanged.connect(lambda _v, s=s: None if s.isSliderDown() else self._save())   # 키보드·클릭
+        self.mute_fullscreen.toggled.connect(self._save)
+        self.mute_dnd.toggled.connect(self._save)
+
+    @staticmethod
+    def _slider(lo: int, hi: int):
+        from PySide6.QtWidgets import QSlider
+        s = QSlider(Qt.Orientation.Horizontal)
+        s.setRange(lo, hi)
+        s.setSingleStep(5)
+        s.setPageStep(10)
+        s.setTickPosition(QSlider.TickPosition.TicksBelow)
+        s.setTickInterval(10 if hi - lo <= 100 else 25)
+        s.valueChanged.connect(lambda v, s=s: s.setToolTip(f"{v:+d}" if lo < 0 else f"{v}"))
+        return s
+
+    def showEvent(self, event) -> None:
+        if not self._voices_loaded:
+            self._load_voices()
+        super().showEvent(event)
+
+    def _fill(self) -> None:
+        t = self.settings.tts
+        for w in (self.enabled, self.mute_fullscreen, self.mute_dnd):
+            w.blockSignals(True)
+        self.enabled.setChecked(t.enabled)
+        self.mute_fullscreen.setChecked(t.mute_fullscreen)
+        self.mute_dnd.setChecked(t.mute_dnd)
+        for w in (self.enabled, self.mute_fullscreen, self.mute_dnd):
+            w.blockSignals(False)
+        self.engine.setCurrentIndex(max(0, self.engine.findData(t.engine)))
+        self.length.setCurrentIndex(max(0, self.length.findData(t.length)))
+        self.volume.setValue(t.volume)
+        self.pitch.setValue(t.pitch)
+        self.speed.setValue(t.speed)
+        self._fill_voices()
+
+    def _fill_voices(self) -> None:
+        t = self.settings.tts
+        self.voice.clear()
+        if self.engine.currentData() == "edge":
+            choices = self._edge_voices or list(EDGE_VOICES.items())
+            for key, label in choices:
+                self.voice.addItem(label, key)
+            idx = self.voice.findData(t.voice or DEFAULT_EDGE_VOICE)
+            if idx < 0 and t.voice:
+                self.voice.addItem(t.voice, t.voice)
+                idx = self.voice.count() - 1
+            self.voice.setCurrentIndex(max(0, idx))
+            extra = len(choices) - sum(1 for k, _ in choices if k.startswith("ko-"))
+            self.voice_note.setText(
+                "인터넷이 필요해요. 안 되면 Windows 음성으로 대신 말해요. "
+                + (f"한국어 음성 외에 다국어 음성 {extra}개도 있지만 실험적이에요. "
+                   "짧은 말소리를 못 읽어서 소리가 안 나거나 늦을 수 있어요."
+                   if extra else "'목록 새로고침'을 누르면 한국어를 읽을 수 있는 다국어 음성도 불러와요."))
+            return
+        windows_voices = self._windows_voices
+        self.voice.addItem("자동 (한국어 음성)", "")
+        for name, korean in windows_voices or []:
+            self.voice.addItem(f"{name}{'' if korean else '  (한국어 아님)'}", name)
+        idx = self.voice.findData(t.voice)
+        if idx < 0 and t.voice:                       # 목록을 아직 안 불렀어도 고른 음성은 보이게
+            self.voice.addItem(t.voice, t.voice)
+            idx = self.voice.count() - 1
+        self.voice.setCurrentIndex(max(0, idx))
+        if windows_voices is not None and not any(k for _, k in windows_voices):
+            self.voice_note.setText("한국어 음성이 없어요. Windows 설정 → 시간 및 언어 → 음성 → '음성 추가'에서 "
+                                    "한국어를 추가하면 더 자연스러워요.")
+        else:
+            self.voice_note.setText("높이를 올리면 조금 빨라지기도 해요 (캐릭터다운 소리).")
+
+    def _load_voices(self, force: bool = False) -> None:
+        if self._voices_loaded and not force:
+            return
+        edge = self.engine.currentData() == "edge"
+        if edge and self.list_edge_voices is None:
+            self._fill_voices()
+            return
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if edge:
+                self._edge_voices = self.list_edge_voices() or None
+            else:
+                self._windows_voices = self.list_windows_voices()
+            self._voices_loaded = True
+            self.status.setText("")
+        except Exception as e:   # TtsError 등: 목록만 못 불러온 것 (Edge는 기본 3개로)
+            self.status.setText(f"⚠ 음성 목록을 불러오지 못했어요: {e}")
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        self._fill_voices()
+
+    def _on_engine(self, *_args) -> None:
+        self.settings.tts.voice = ""                  # 엔진이 바뀌면 음성은 자동으로
+        self._voices_loaded = False
+        self._load_voices()
+        self._save()
+
+    def _save(self, *_args) -> None:
+        t = self.settings.tts
+        previous = t.to_dict()
+        t.enabled = self.enabled.isChecked()
+        t.engine = self.engine.currentData() or "windows"
+        t.voice = self.voice.currentData() or ""
+        t.length = self.length.currentData() or "short"
+        t.volume = self.volume.value()
+        t.pitch = self.pitch.value()
+        t.speed = self.speed.value()
+        t.mute_fullscreen = self.mute_fullscreen.isChecked()
+        t.mute_dnd = self.mute_dnd.isChecked()
+        if t.to_dict() == previous:
+            return
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            for key, value in previous.items():
+                setattr(t, key, value)
+            QMessageBox.warning(self, "방부", str(e))
+            self._fill()
+            return
+        self.tts_changed.emit()
+
+    def show_result(self, ok: bool, message: str) -> None:
+        self.status.setText("" if ok else f"⚠ {message}")

@@ -16,6 +16,7 @@ from logic_core.abilities.cleanup import CleanupSettings
 from logic_core.abilities.web import DEFAULT_BOOKMARKS
 from logic_core.rag.assistant import RagSettings
 from logic_core.triggers import NoticePolicy
+from logic_core.tts import TtsSettings
 from logic_core.persona import CharacterProfile
 
 DEFAULT_LOCATION = {"name": "서울", "latitude": 37.5665, "longitude": 126.9780}
@@ -73,6 +74,7 @@ class Settings:
     cleanup: CleanupSettings = field(default_factory=CleanupSettings)   # 임시 파일 자동 정리
     rag: RagSettings = field(default_factory=RagSettings)                # 문서 검색 (등록한 폴더)
     general: GeneralSettings = field(default_factory=GeneralSettings)    # 모델·예산·알림 규칙
+    tts: TtsSettings = field(default_factory=TtsSettings)                # 목소리 (말소리를 실제 소리로)
     path: Path = Path("config/settings.json")   # 저장할 위치 (파일 내용에는 안 들어감)
 
     @classmethod
@@ -91,6 +93,7 @@ class Settings:
             cleanup=CleanupSettings.from_dict(data.get("cleanup")),
             rag=RagSettings.from_dict(data.get("rag")),
             general=GeneralSettings.from_dict(data.get("general")),
+            tts=TtsSettings.from_dict(data.get("tts")),
             path=path,
         )
 
@@ -107,6 +110,7 @@ class Settings:
             "location": self.location, "apps": self.apps, "character": self.character.to_dict(),
             "bookmarks": self.bookmarks, "browser": self.browser, "documents_dir": self.documents_dir,
             "cleanup": self.cleanup.to_dict(), "rag": self.rag.to_dict(), "general": self.general.to_dict(),
+            "tts": self.tts.to_dict(),
         })
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")

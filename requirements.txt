@@ -3,3 +3,4 @@ python-dotenv
 pytest
 PySide6
 keyring
+edge-tts
