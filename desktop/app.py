@@ -27,7 +27,7 @@ from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
-    SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
+    QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
     TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
@@ -35,6 +35,7 @@ from desktop.ui_logic import (
     voice_toggle,
 )
 from desktop.listen import MicListener
+from desktop.clipboard_bridge import ClipboardBridge, GuiCaller
 from desktop.screen_watch import ForegroundTracker, OwnWindowHider
 from desktop.voice import VoicePlayer
 from desktop.worker import ApprovalBridge, TalkWorker
@@ -69,7 +70,10 @@ log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
-from logic_core.screen import ScreenSettings, make_screen_tool
+from logic_core.browser import make_current_page_tool
+from logic_core.clipboard import make_clipboard_tools
+from logic_core.screen import ScreenSettings, encode as encode_image, make_screen_tool
+from logic_core.webpage import WebSettings, make_read_page_tool
 from logic_core.tools import Tool
 from logic_core.tts import EdgeEngine, Synthesizer, WindowsEngine, make_request, should_speak, warmup_texts
 
@@ -171,6 +175,11 @@ class BangbooApp(QObject):
         self.foreground = ForegroundTracker(self)
         self.hider = OwnWindowHider(self)
         self._register_screen_tool()
+        # 클립보드·웹 페이지: 복사한 글 요약·번역·다듬기, 링크·지금 보는 페이지 요약
+        self.clipboard = ClipboardBridge(GuiCaller(self))
+        for tool in make_clipboard_tools(self.clipboard.read, self.clipboard.write, encode_image):
+            tools.register(tool)
+        self._register_web_read_tools()
         # MCP 서버: 다른 프로그램의 도구 (연결은 켜고 조금 뒤 배경에서)
         self.mcp = McpManager(lambda: self.settings.mcp, tools, SecretStore(),
                               on_change=self.mcp_status_changed.emit)
@@ -279,8 +288,16 @@ class BangbooApp(QObject):
             self.foreground.last_window, lambda: ScreenSettings(self.settings.general.screen_permission),
             hide_own_windows=self.hider.run_hidden))
 
+    def _register_web_read_tools(self) -> None:
+        self.core_tools.replace("read_web_page", make_read_page_tool(
+            lambda: WebSettings.from_value(self.settings.general.web_permission)))
+        if sys.platform == "win32":
+            self.core_tools.replace("read_current_page", make_current_page_tool(
+                self.foreground.last_window, self.clipboard.ops()))
+
     def _on_general_changed(self) -> None:
         self._register_screen_tool()          # 화면 보여 주기 권한이 바뀌었을 수 있음
+        self._register_web_read_tools()       # 웹 페이지 읽기 권한도
         g = self.settings.general
         if isinstance(self.core.llm, AnthropicLLM):   # 재시작 없이 다음 대화부터 새 모델
             self.core.llm.model = g.model_chat or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
@@ -736,6 +753,7 @@ class BangbooApp(QObject):
         dnd = getattr(self, "notices", None) and self.notices.do_not_disturb
         return [
             ("말 걸기", self.window.open_input),
+            ("빠른 부탁", [(label, (lambda *_, t=text: self._quick(t))) for label, text in QUICK_ACTIONS]),
             ("보이기 / 숨기기", self._toggle_window),
             ("상태 보기", self._show_state),
             ("설정", lambda: self.open_settings()),
@@ -745,6 +763,14 @@ class BangbooApp(QObject):
             ("-", None),
             ("종료", self.quit),
         ]
+
+    def _quick(self, text: str) -> None:
+        """메뉴의 빠른 부탁: 주인이 입력창에 친 것과 똑같이 처리."""
+        if self.window.busy:
+            self.window.show_notice("지금 다른 대답을 만드는 중이에요. 끝나면 다시 눌러 주세요.")
+            return
+        self.window.show()
+        self._on_message(text)
 
     def _tray_icon(self) -> QIcon:
         path = find_character_image("neutral")

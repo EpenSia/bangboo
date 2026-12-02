@@ -341,11 +341,14 @@ class CharacterWindow(QWidget):
     def _save_position(self) -> None:
         UiPrefs(x=self.x(), y=self.y()).save(self.prefs_path)
 
-    def build_menu(self, actions: list[tuple[str, callable]]) -> QMenu:
-        menu = QMenu(self)
+    def build_menu(self, actions: list[tuple[str, callable]], parent: QMenu | None = None) -> QMenu:
+        """actions: (이름, 실행할 것). 실행할 것 자리에 목록을 넣으면 하위 메뉴."""
+        menu = parent if parent is not None else QMenu(self)
         for label, handler in actions:
             if label == "-":
                 menu.addSeparator()
+            elif isinstance(handler, list):
+                self.build_menu(handler, menu.addMenu(label))
             else:
                 action = menu.addAction(label)
                 action.triggered.connect(handler)

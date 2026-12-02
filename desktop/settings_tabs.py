@@ -45,6 +45,7 @@ from logic_core.mcp import (
 )
 from logic_core.rag.semantic import MODELS as SEMANTIC_MODELS, SemanticIndex
 from logic_core.screen import PERMISSIONS as SCREEN_PERMISSIONS
+from logic_core.webpage import PERMISSIONS as WEB_PERMISSIONS
 from logic_core.tts import DEFAULT_EDGE_VOICE, EDGE_VOICES, ENGINES, LENGTHS
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
 from logic_core.version import __version__
@@ -1514,6 +1515,11 @@ class GeneralTab(QWidget):
         for key, label in SCREEN_PERMISSIONS.items():
             self.screen.addItem(label, key)
         self.screen.setToolTip("'이 화면 뭐야?'처럼 물으면 보던 창을 찍어 Claude에게 보여 줘요. 파일로 저장하지 않아요.")
+        self.web = QComboBox()
+        for key, label in WEB_PERMISSIONS.items():
+            self.web.addItem(label, key)
+        self.web.setToolTip("'이 링크 요약해줘'처럼 주소를 주면 그 페이지 글을 가져와요. 허락 창에 사이트와 주소가 보여요.\n"
+                            "(지금 보는 페이지 읽기는 브라우저에서 온 주소라 알리고 바로 읽어요)")
         version = QLabel(f"방부 집사 v{__version__}")
         version.setStyleSheet("color:#7a8a89")
 
@@ -1530,6 +1536,7 @@ class GeneralTab(QWidget):
         form.addRow("하루 알림 수", self.daily_limit)
         form.addRow("업데이트", self.check_updates)
         form.addRow("화면 보여 주기", self.screen)
+        form.addRow("웹 페이지 읽기", self.web)
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -1547,6 +1554,7 @@ class GeneralTab(QWidget):
         self.stop_over.toggled.connect(self._save)
         self.check_updates.toggled.connect(self._save)
         self.screen.activated.connect(self._save)
+        self.web.activated.connect(self._save)
         for t in (self.quiet_start, self.quiet_end):
             t.editingFinished.connect(self._save)
         self.daily_limit.editingFinished.connect(self._save)
@@ -1574,6 +1582,7 @@ class GeneralTab(QWidget):
         self.check_updates.setChecked(g.check_updates)
         self.check_updates.blockSignals(False)
         self.screen.setCurrentIndex(max(0, self.screen.findData(g.screen_permission)))
+        self.web.setCurrentIndex(max(0, self.web.findData(g.web_permission)))
         self._refresh_usage()
 
     def _refresh_usage(self) -> None:
@@ -1597,6 +1606,7 @@ class GeneralTab(QWidget):
         g.daily_limit = self.daily_limit.value()
         g.check_updates = self.check_updates.isChecked()
         g.screen_permission = self.screen.currentData() or "approve"
+        g.web_permission = self.web.currentData() or "approve"
         if g.to_dict() == previous:
             return
         try:

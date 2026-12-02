@@ -126,6 +126,14 @@ TAB_VOICE = "목소리"
 TAB_LISTEN = "음성 명령"
 TAB_MCP = "MCP"
 
+# 메뉴 '빠른 부탁': (메뉴 이름, 방부에게 보낼 말) — 입력창에 친 것과 똑같이 처리됨
+QUICK_ACTIONS = [
+    ("복사한 글 요약", "복사해 둔 글을 핵심만 3~5줄로 요약해줘."),
+    ("복사한 글 번역", "복사해 둔 글을 번역해줘. 한국어면 영어로, 다른 말이면 한국어로. 번역문은 클립보드에도 넣어줘."),
+    ("복사한 글 다듬기", "복사해 둔 글을 뜻은 그대로 두고 자연스럽게 다듬어서 클립보드에 넣어줘. 무엇을 고쳤는지 짧게 알려줘."),
+    ("지금 보는 페이지 요약", "지금 보던 웹 페이지를 핵심만 요약해줘."),
+]
+
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
 TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN, "/mcp": TAB_MCP}   # 특정 탭을 바로 여는 명령
 
