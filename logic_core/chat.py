@@ -25,6 +25,7 @@ from logic_core.logs import setup_logging
 from logic_core.usage import UsageTracker, make_usage_tool, over_budget
 from logic_core.persona import with_subject_josa
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
+from logic_core.rag.semantic import SemanticIndex
 from logic_core.rag.index import DocumentIndex
 from logic_core.speech import make_speech
 from logic_core.reminders import ReminderStore, alarm_text, make_reminder_tools
@@ -84,8 +85,9 @@ def main() -> None:
     tools = build_tools(settings, writer=llm_writer(lambda: core.llm), reminders=reminders)   # core는 아래에서 만들어짐
     # 문서 검색 (설정 창에서 켜고 폴더를 등록했을 때만). 방부 자신의 data 폴더는 읽지 않음
     doc_index = DocumentIndex()
-    indexer = RagIndexer(doc_index, lambda: settings.rag, exclude=[Path("data")])
-    register_rag_tools(tools, doc_index, lambda: settings.rag)
+    semantic = SemanticIndex()
+    indexer = RagIndexer(doc_index, lambda: settings.rag, exclude=[Path("data")], semantic=semantic)
+    register_rag_tools(tools, doc_index, lambda: settings.rag, semantic)
     if settings.rag.enabled:
         indexer.start()
     tools.register(make_usage_tool(usage, lambda: settings.general.budget_usd))

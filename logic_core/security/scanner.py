@@ -21,6 +21,7 @@ from pathlib import Path
 
 from logic_core.logs import get_logger
 from logic_core.security.probes import ProcInfo, Probes, default_watch_folders
+from logic_core.security.behavior import IocStore, chain_risk, is_public_ip
 from logic_core.security.rules import (
     Assessment, FileFacts, assess, command_target, in_risky_place, is_candidate,
 )
@@ -33,6 +34,10 @@ MAX_SEEN_PROCESSES = 3000
 CPU_HEAVY_PERCENT = 40   # 전체 CPU의 이만큼 이상을
 CPU_HEAVY_MINUTES = 10   # 이만큼 계속 쓰면
 CPU_IDLE_MINUTES = 5     # (주인이 이만큼 이상 손을 뗀 상태일 때만)
+GPU_HEAVY_PERCENT = 50   # 그래픽카드를 이만큼 이상 (채굴은 보통 90% 넘게)
+GPU_HEAVY_MINUTES = 10
+NET_EVERY = 5            # 인터넷 연결 확인은 5번에 한 번 (약 5분)
+MAX_NET_CHECKED = 2000
 SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".venv", "venv", "$recycle.bin"}
 
 
@@ -45,7 +50,7 @@ class Finding:
     level: str               # high / medium
     score: int
     reasons: list[str]
-    source: str              # folder / autorun / task / service / process / cpu
+    source: str              # folder / autorun / task / service / process / cpu / gpu / chain / network / ioc
     sha256: str | None = None
     status: str = "new"      # new / stopped / quarantined / trusted / gone
     autorun_key: str | None = None
@@ -71,6 +76,7 @@ class SecurityState:
     tasks: dict[str, str] | None = None
     services: dict[str, str] | None = None
     seen_processes: list[str] | None = None                   # 실행된 적 있는 프로그램 경로 (소문자)
+    net_checked: list[str] = field(default_factory=list)      # 인터넷 연결을 이미 확인한 프로그램 경로 (소문자)
 
 
 def resolve_target(command: str) -> Path | None:
@@ -111,6 +117,11 @@ class SecurityScanner:
         self._cpu_samples: dict[int, tuple[float, datetime]] = {}
         self._cpu_heavy_since: dict[int, tuple[datetime, list[float]]] = {}
         self._cpu_reported: set[tuple[int, str]] = set()
+        self._gpu_heavy_since: dict[int, tuple[datetime, list[float]]] = {}
+        self._gpu_reported: set[tuple[int, str]] = set()
+        self._known_pids: set[int] | None = None               # '무엇이 실행했나' 확인용 (첫 확인은 기록만)
+        self._ioc_reported: set[tuple[str, str]] = set()
+        self.ioc = IocStore(self.data_dir / "ioc")             # 알려진 악성 해시·IP·도메인 목록
 
     # ── 설정 ──────────────────────────────────────────────
     def enable(self, folders: list[str] | None = None, watch_autoruns: bool = True) -> None:
@@ -153,6 +164,7 @@ class SecurityScanner:
             seen = None if self.state.seen_processes is None else set(self.state.seen_processes)
             trusted = set(self.state.trusted)
         self._scan_count += 1
+        self.ioc.refresh()
 
         current = self._scan_folders(folders)
         autoruns = self._read_autoruns() if watch_autoruns else {}
@@ -186,9 +198,19 @@ class SecurityScanner:
                                 found.append(finding)
             procs = self.probes.processes()
             if procs is not None:
-                seen, more = self._check_processes(procs, seen, now, trusted)
+                chained = self._check_chains(procs, now, trusted)
+                found += chained
+                seen, more = self._check_processes(procs, seen, now, trusted, skip={f.path.lower() for f in chained})
                 found += more
                 found += self._check_cpu(procs, now, trusted)
+                found += self._check_gpu(procs, now, trusted)
+                if self._scan_count % NET_EVERY == 1:
+                    with self.lock:
+                        net_checked = set(self.state.net_checked)
+                    more, net_checked = self._check_network(procs, now, trusted, net_checked)
+                    found += more
+                    with self.lock:
+                        self.state.net_checked = sorted(net_checked)[-MAX_NET_CHECKED:]
 
         with self.lock:
             if not self.state.enabled:   # 스캔하는 동안 꺼졌으면 버림
@@ -208,7 +230,7 @@ class SecurityScanner:
 
     # ── 실행 중인 프로그램 ────────────────────────────────
     def _check_processes(self, procs: list[ProcInfo], seen: set[str] | None, now: datetime,
-                         trusted: set[str]) -> tuple[set[str], list[Finding]]:
+                         trusted: set[str], skip: set[str] = frozenset()) -> tuple[set[str], list[Finding]]:
         """처음 보는 실행 파일이 실행되면 검사한다. 첫 확인 때는 지금 실행 중인 것을 기록만."""
         first = seen is None
         seen = set() if seen is None else seen
@@ -220,7 +242,7 @@ class SecurityScanner:
             if key in seen:
                 continue
             seen.add(key)
-            if first:
+            if first or key in skip:
                 continue
             finding = self._check_file(Path(proc.path), now, "process", trusted, running=True, pid=proc.pid)
             if finding:
@@ -264,6 +286,108 @@ class SecurityScanner:
             if pid not in alive:
                 del self._cpu_heavy_since[pid]
         return found
+
+    # ── 무엇이 무엇을 실행했나 ──────────────────────────────
+    def _check_chains(self, procs: list[ProcInfo], now: datetime, trusted: set[str]) -> list[Finding]:
+        """새로 실행된 프로그램마다 '누가 실행했는지' 확인 (문서 프로그램·런처 → 명령 도구 등).
+        1분마다 보는 거라 아주 짧게 실행되고 끝난 건 놓칠 수 있다."""
+        by_pid = {p.pid: p for p in procs}
+        first = self._known_pids is None
+        known = self._known_pids or set()
+        self._known_pids = set(by_pid)
+        if first:
+            return []
+        found = []
+        for p in procs:
+            if p.pid in known or p.pid == os.getpid():
+                continue
+            risk = chain_risk(p, by_pid.get(p.parent_pid) if p.parent_pid else None)
+            if risk is None:
+                continue
+            path = Path(p.path) if p.path else Path(p.name + ".exe")
+            finding = self._check_file(path, now, "chain", trusted, running=True, pid=p.pid,
+                                       chain_score=risk.score, chain_reasons=risk.reasons)
+            if finding:
+                found.append(finding)
+        return found
+
+    # ── 그래픽카드 채굴 ──────────────────────────────────────
+    def _check_gpu(self, procs: list[ProcInfo], now: datetime, trusted: set[str]) -> list[Finding]:
+        """주인이 쉬는 동안 GPU를 오래 많이 쓰는 프로그램. 주인이 PC를 쓰는 중엔 GPU를 확인하지도 않음 (가볍게)."""
+        idle = self.probes.idle_seconds()
+        if idle is None or idle < CPU_IDLE_MINUTES * 60:
+            self._gpu_heavy_since.clear()
+            return []
+        usage = self.probes.gpu_usage()
+        if not usage:
+            self._gpu_heavy_since.clear()
+            return []
+        by_pid = {p.pid: p for p in procs}
+        found = []
+        for pid in list(self._gpu_heavy_since):
+            if usage.get(pid, 0) < GPU_HEAVY_PERCENT:
+                del self._gpu_heavy_since[pid]
+        for pid, percent in usage.items():
+            p = by_pid.get(pid)
+            if percent < GPU_HEAVY_PERCENT or p is None or not p.path or pid == os.getpid():
+                continue
+            since, values = self._gpu_heavy_since.get(pid, (now, []))
+            values = values + [percent]
+            self._gpu_heavy_since[pid] = (since, values)
+            key = (pid, p.path.lower())
+            if now - since >= timedelta(minutes=GPU_HEAVY_MINUTES) and key not in self._gpu_reported:
+                self._gpu_reported.add(key)
+                finding = self._check_file(Path(p.path), now, "gpu", trusted, running=True, pid=pid,
+                                           gpu_percent=sum(values) / len(values), require_suspicious=True)
+                if finding:
+                    found.append(finding)
+        return found
+
+    # ── 인터넷 연결 ─────────────────────────────────────────
+    def _check_network(self, procs: list[ProcInfo], now: datetime, trusted: set[str],
+                       checked: set[str]) -> tuple[list[Finding], set[str]]:
+        """(1) 알려진 악성 IP·도메인(IoC)에 연결된 프로그램 → 서명이 있어도 알림
+        (2) AppData·Temp 같은 곳의 서명 없는 프로그램이 인터넷에 연결 → 프로그램마다 한 번 확인"""
+        conns = self.probes.connections()
+        if not conns:
+            return [], checked
+        by_pid = {p.pid: p for p in procs}
+        dns = (self.probes.dns_cache() or {}) if self.ioc.domains else {}
+        found, done_now = [], set()
+        for c in conns:
+            if not is_public_ip(c.remote_ip):
+                continue
+            p = by_pid.get(c.pid)
+            if p is None or p.pid == os.getpid():
+                continue
+            path = Path(p.path) if p.path else Path(p.name + ".exe")
+            key = str(path).lower()
+            where = f"{c.remote_ip}:{c.remote_port}"
+            hit = None
+            if self.ioc.match_ip(c.remote_ip):
+                hit = f"악성 서버 IP {c.remote_ip}"
+            else:
+                for name in sorted(dns.get(c.remote_ip, ())):
+                    bad = self.ioc.match_domain(name)
+                    if bad:
+                        hit, where = f"악성 도메인 {bad}", f"{name} ({c.remote_ip}:{c.remote_port})"
+                        break
+            if hit:
+                if (key, hit) in self._ioc_reported:
+                    continue
+                self._ioc_reported.add((key, hit))
+                finding = self._check_file(path, now, "ioc", trusted, running=True, pid=p.pid, ioc=hit, network=where)
+                if finding:
+                    found.append(finding)
+                continue
+            if key in checked or key in done_now or not p.path or not in_risky_place(path):
+                continue
+            done_now.add(key)
+            finding = self._check_file(path, now, "network", trusted, running=True, pid=p.pid, network=where,
+                                       require_unsigned=True)
+            if finding:
+                found.append(finding)
+        return found, checked | done_now
 
     def _scan_folders(self, folders: list[Path]) -> dict[str, list]:
         result: dict[str, list] = {}
@@ -326,15 +450,21 @@ class SecurityScanner:
         return any(resolved == own or own in resolved.parents for own in self.own_paths)
 
     def _check_file(self, path: Path, now: datetime, source: str, trusted: set[str], running: bool = False,
-                    pid: int | None = None, cpu_percent: float | None = None,
-                    require_suspicious: bool = False) -> Finding | None:
+                    pid: int | None = None, require_suspicious: bool = False, require_unsigned: bool = False,
+                    **extra) -> Finding | None:
+        """extra: FileFacts의 추가 정보 (cpu_percent, gpu_percent, chain_score/chain_reasons, network, ioc)."""
         if self._is_own(path):
             return None
         sha = sha256_of(path)
         if sha and sha in trusted:
             return None
-        facts = self._facts(path, running=running, cpu_percent=cpu_percent)
-        if require_suspicious:
+        if self.ioc.match_hash(sha) and not extra.get("ioc"):
+            extra["ioc"] = f"악성 파일 해시 {sha[:16]}…"
+            source = "ioc"
+        facts = self._facts(path, running=running, **extra)
+        if require_unsigned and facts.signature is not None and facts.signature.status == "Valid" and not facts.ioc:
+            return None
+        if require_suspicious and not facts.ioc:
             # CPU를 많이 쓴다는 것만으로는 알리지 않음 (정상 서명된 게임·인코더 등). 서명 없거나 수상한 위치일 때만
             sig_ok = facts.signature is not None and facts.signature.status == "Valid"
             if sig_ok and not facts.in_risky_place:

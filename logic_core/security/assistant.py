@@ -37,15 +37,31 @@ def place_label(f: Finding) -> str:
 def main_reason(f: Finding) -> str:
     """알림에 쓸 대표 이유 (좋은 이유 '서명이 있어요'는 빼고)."""
     risky = [r for r in f.reasons if "정상적인 디지털 서명" not in r and "등록 위치:" not in r]
-    # 채굴 의심(CPU)이 있으면 그 이유를 가장 먼저
-    risky.sort(key=lambda r: 0 if "CPU" in r else 1)
+    # 가장 결정적인 이유를 먼저: 악성 목록 일치 > 실행 관계 > 채굴(CPU·GPU) > 나머지
+    def rank(r: str) -> int:
+        if "IoC" in r:
+            return 0
+        if "실행했어요" in r:
+            return 1
+        if "CPU" in r or "GPU" in r:
+            return 2
+        return 3
+    risky.sort(key=rank)
     return risky[0] if risky else "확인이 필요해요"
 
 
 def notice_for(f: Finding) -> Notice:
     high = f.level == "high"
     where = place_label(f)
-    if f.source == "cpu":
+    if f.source == "ioc":
+        head = f"주인님! '{f.name}'이(가) 알려진 악성 정보와 일치해요!"
+    elif f.source == "chain":
+        head = f"주인님! 수상한 방식으로 '{f.name}'이(가) 실행됐어요!"
+    elif f.source == "network":
+        head = f"주인님! 서명 없는 프로그램 '{f.name}'이(가) 인터넷에 연결돼 있어요!"
+    elif f.source == "gpu":
+        head = f"주인님! '{f.name}'이(가) 주인님이 쉬는 동안 그래픽카드를 계속 많이 쓰고 있어요!"
+    elif f.source == "cpu":
         head = f"주인님! '{f.name}'이(가) 주인님이 쉬는 동안 CPU를 계속 많이 쓰고 있어요!"
     elif f.source == "process":
         head = f"주인님! 처음 보는 프로그램 '{f.name}'이(가) 실행됐어요!"
@@ -99,6 +115,10 @@ def make_security_report_tool(scanner: SecurityScanner, defender: DefenderStatus
                  "실행 중(프로세스 번호)": f.pid} for f in open_items
             ],
             "격리된 파일 수": len(scanner.quarantined()),
+            "알려진 악성 목록(IoC)": (f"{scanner.ioc.count}개 항목 (data\\ioc 폴더)" if scanner.ioc.count
+                                    else "없음 — data\\ioc 폴더에 악성 해시·IP·도메인 목록(.txt)을 넣으면 대조해요"),
+            "감시 항목": "새 파일·자동 실행·예약 작업·서비스·처음 보는 프로그램·채굴(CPU·GPU)·"
+                       "문서 프로그램/런처가 명령 도구 실행·서명 없는 프로그램의 인터넷 연결·IoC",
             "주의": "방부의 감시는 백신을 대신하지 않는 보조 기능이에요.",
         }
 

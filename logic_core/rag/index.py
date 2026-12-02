@@ -4,6 +4,7 @@
 - 검색은 BM25: 질문의 낱말이 조각에 얼마나 자주, 얼마나 드물게 나오는지로 점수를 매긴다.
   한국어는 조사가 붙어도 맞도록 글자 2-gram으로, 영어·코드는 낱말 그대로 쓴다.
 - 바뀐 파일만 다시 읽는다 (크기·수정 시각 비교). 지워진 파일은 색인에서 뺀다.
+- 의미 검색(semantic.py)이 켜져 있으면 두 검색의 순위를 섞는다 (낱말이 달라도 뜻이 가까운 조각도 찾음).
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from logic_core.rag.loaders import SKIP_DIRS, UnsupportedFile, is_supported, load_text
+from logic_core.rag.semantic import TOP_N, SemanticIndex, chunk_key, rrf_merge
 
 CHUNK_CHARS = 800
 OVERLAP_LINES = 2
@@ -104,6 +106,8 @@ class DocumentIndex:
         self._postings: dict[str, dict[int, int]] = {}
         self._chunks: list[Chunk] = []
         self._lengths: list[int] = []
+        self._keys: list[str] = []                # 조각마다 내용으로 만든 키 (의미 검색 벡터와 짝)
+        self._key_index: dict[str, int] = {}
         self._load()
 
     # 갱신
@@ -177,16 +181,24 @@ class DocumentIndex:
             for term, tf in counts.items():
                 postings[term][i] = tf
         self._chunks, self._postings, self._lengths = chunks, dict(postings), lengths
+        self._keys = [chunk_key(c.path, c.start_line, c.end_line, c.text) for c in chunks]
+        self._key_index = {k: i for i, k in enumerate(self._keys)}
         self.status.files = len(self.files)
         self.status.chunks = len(chunks)
 
-    # 검색
-    def search(self, query: str, k: int = 5) -> list[Hit]:
+    def embed_items(self) -> list[tuple[str, str]]:
+        """의미 검색용 [(키, 내용)] — 파일 이름을 앞에 붙여 뜻을 더 잘 잡게."""
         with self.lock:
-            chunks, postings, lengths = self._chunks, self._postings, self._lengths
-        terms = set(tokenize(query))
-        if not chunks or not terms:
+            return [(k, f"{Path(c.path).name}\n{c.text}") for k, c in zip(self._keys, self._chunks)]
+
+    # 검색
+    def search(self, query: str, k: int = 5, semantic: SemanticIndex | None = None) -> list[Hit]:
+        """낱말 검색(BM25). semantic이 준비돼 있으면 의미 검색 결과와 순위를 섞는다(하이브리드)."""
+        with self.lock:
+            chunks, postings, lengths, key_index = self._chunks, self._postings, self._lengths, self._key_index
+        if not chunks or not query.strip():
             return []
+        terms = set(tokenize(query))
         n = len(chunks)
         avg = sum(lengths) / n
         scores: dict[int, float] = defaultdict(float)
@@ -198,13 +210,17 @@ class DocumentIndex:
             for i, tf in docs.items():
                 norm = tf * (BM25_K1 + 1) / (tf + BM25_K1 * (1 - BM25_B + BM25_B * lengths[i] / avg))
                 scores[i] += idf * norm
+        ranked = sorted(scores.items(), key=lambda x: -x[1])
+        if semantic is not None and semantic.ready:
+            meaning = [key_index[key] for key, _sim in semantic.search(query) if key in key_index]
+            ranked = rrf_merge([[i for i, _ in ranked[:TOP_N]], meaning])
         hits, per_file = [], Counter()
-        for i, score in sorted(scores.items(), key=lambda x: -x[1]):
+        for i, score in ranked:
             c = chunks[i]
             if per_file[c.path] >= MAX_HITS_PER_FILE:
                 continue      # 한 파일이 결과를 다 차지하지 않게
             per_file[c.path] += 1
-            hits.append(Hit(c.path, c.start_line, c.end_line, c.text, round(score, 3)))
+            hits.append(Hit(c.path, c.start_line, c.end_line, c.text, round(score, 4)))
             if len(hits) >= k:
                 break
         return hits

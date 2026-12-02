@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt, QTime, Signal
-from PySide6.QtGui import QGuiApplication, QImageReader, QMovie
+from PySide6.QtCore import Qt, QTime, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QImageReader, QMovie
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QSpinBox, QTimeEdit, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel,
@@ -39,6 +39,7 @@ from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
 from logic_core.listen import MODELS, clean_wake_words, wake_word_problem
+from logic_core.rag.semantic import MODELS as SEMANTIC_MODELS, SemanticIndex
 from logic_core.tts import DEFAULT_EDGE_VOICE, EDGE_VOICES, ENGINES, LENGTHS
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
 from logic_core.version import __version__
@@ -852,7 +853,8 @@ class SecurityTab(QWidget):
 
         self.autoruns = QCheckBox("자동 실행 항목도 감시 (시작프로그램 폴더, 레지스트리 Run)")
         self.autoruns.toggled.connect(self._toggle_autoruns)
-        self.system = QCheckBox("시스템도 감시 (예약 작업·서비스, 새로 실행된 프로그램, 쉬는 동안 CPU를 많이 쓰는 프로그램)")
+        self.system = QCheckBox("시스템도 감시 (예약 작업·서비스, 새로 실행된 프로그램과 무엇이 실행했는지, "
+                                  "쉬는 동안 CPU·그래픽카드를 많이 쓰는 프로그램, 서명 없는 프로그램의 인터넷 연결)")
         self.system.toggled.connect(self._toggle_system)
 
         self.findings = QTableWidget(0, 4)
@@ -896,6 +898,16 @@ class SecurityTab(QWidget):
         layout.addLayout(folder_buttons)
         layout.addWidget(self.autoruns)
         layout.addWidget(self.system)
+        ioc_row = QHBoxLayout()
+        self.ioc_label = QLabel()
+        self.ioc_label.setWordWrap(True)
+        self.ioc_label.setToolTip("보안 업체·기관이 공개한 악성 파일 해시(SHA-256), 악성 서버 IP·도메인 목록을 "
+                                  ".txt로 넣으면 새 파일·실행 중인 프로그램·인터넷 연결과 대조해요. 한 줄에 하나, # 뒤는 설명.")
+        open_ioc = QPushButton("IoC 폴더 열기")
+        open_ioc.clicked.connect(self._open_ioc_folder)
+        ioc_row.addWidget(self.ioc_label, 1)
+        ioc_row.addWidget(open_ioc)
+        layout.addLayout(ioc_row)
         layout.addWidget(QLabel("<b>발견한 것</b>"))
         layout.addWidget(self.findings)
         layout.addWidget(self.detail)
@@ -909,6 +921,21 @@ class SecurityTab(QWidget):
         self.refresh()
         super().showEvent(event)
 
+    def _open_ioc_folder(self) -> None:
+        folder = self.scanner.ioc.folder
+        folder.mkdir(parents=True, exist_ok=True)
+        readme = folder / "읽어보세요.txt"
+        if not readme.exists():
+            readme.write_text(
+                "# 이 폴더에 .txt(또는 .csv) 파일로 악성 정보를 넣으면 방부가 대조해요.\n"
+                "# 한 줄에 하나: SHA-256 해시, IP, 도메인. '#' 뒤는 설명. hxxp, [.] 같은 무력화 표기도 읽어요.\n"
+                "# 예)\n"
+                "# 275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f  # EICAR 테스트 파일 (해롭지 않은 시험용)\n"
+                "# 203.0.113.50\n"
+                "# evil-example[.]com\n"
+                "# 공개 목록 예: abuse.ch (MalwareBazaar·ThreatFox·URLhaus), KISA 보호나라 공지\n",
+                encoding="utf-8")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
     def refresh(self) -> None:
         status = self.defender.get() if self.defender else None
         text = status.summary() if status else "확인하지 못함 (잠시 뒤 새로고침하거나, 다른 백신을 쓰는 중일 수 있어요)"
@@ -922,6 +949,10 @@ class SecurityTab(QWidget):
             widget.blockSignals(False)
         self.folders.clear()
         self.folders.addItems(state.folders)
+        self.scanner.ioc.refresh()
+        n = self.scanner.ioc.count
+        self.ioc_label.setText(f"알려진 악성 목록(IoC): <b>{n}개</b> 항목과 대조 중" if n else
+                               "알려진 악성 목록(IoC): 없음 — 악성 해시·IP·도메인 목록을 넣으면 대조해요")
 
         self._items = list(reversed(self.scanner.findings()))   # 최근 것부터
         self.findings.setRowCount(0)
@@ -1193,11 +1224,13 @@ class DocumentsTab(QWidget):
     rag_changed = Signal(bool)     # 켜짐/꺼짐 또는 폴더 변경
     reindex_requested = Signal()
 
-    def __init__(self, settings: Settings, index: DocumentIndex, is_running: Callable[[], bool] = lambda: False):
+    def __init__(self, settings: Settings, index: DocumentIndex, is_running: Callable[[], bool] = lambda: False,
+                 semantic: SemanticIndex | None = None):
         super().__init__()
         self.settings = settings
         self.index = index
         self.is_running = is_running
+        self.semantic = semantic
 
         self.enabled = QCheckBox("문서 검색 켜기")
         self.enabled.toggled.connect(self._toggle)
@@ -1229,6 +1262,21 @@ class DocumentsTab(QWidget):
         self.status.setWordWrap(True)
         self.status.setStyleSheet("color:#5b6b6a")
 
+        # 의미 검색 (임베딩)
+        self.meaning = QCheckBox("뜻으로도 찾기 (의미 검색) — 낱말이 달라도 뜻이 가까운 부분을 찾아요")
+        self.meaning.setToolTip("예: '휴가 신청 방법'으로 '연차 사용 절차' 문서를 찾음.\n"
+                                "PC 안에서 도는 다국어 모델을 써서 문서는 밖으로 나가지 않아요 (처음 한 번 모델 내려받기).")
+        self.meaning.toggled.connect(self._toggle_meaning)
+        self.meaning_model = QComboBox()
+        for key, label in SEMANTIC_MODELS.items():
+            self.meaning_model.addItem(f"{label} — {key.split('/')[-1]}", key)
+        self.meaning_model.activated.connect(self._change_meaning_model)
+        self.meaning_status = QLabel()
+        self.meaning_status.setWordWrap(True)
+        self.meaning_status.setStyleSheet("color:#5b6b6a")
+        self.meaning.setEnabled(semantic is not None)
+        self.meaning_model.setEnabled(semantic is not None)
+
         # 비용 없이 검색만 미리 해 보기
         self.query = QLineEdit()
         self.query.setPlaceholderText("검색 시험 (예: 상태 엔진 규칙) — Enter")
@@ -1245,6 +1293,12 @@ class DocumentsTab(QWidget):
         layout.addWidget(self.folders)
         layout.addLayout(buttons)
         layout.addWidget(self.status)
+        layout.addWidget(self.meaning)
+        model_row = QHBoxLayout()
+        model_row.addWidget(QLabel("모델"))
+        model_row.addWidget(self.meaning_model, 1)
+        layout.addLayout(model_row)
+        layout.addWidget(self.meaning_status)
         layout.addWidget(QLabel("<b>검색 시험</b> (API를 쓰지 않아요)"))
         layout.addWidget(self.query)
         layout.addWidget(self.results)
@@ -1273,6 +1327,17 @@ class DocumentsTab(QWidget):
         if st.errors:
             text += "<br>" + "<br>".join(html.escape(e) for e in st.errors[:3])
         self.status.setText(text)
+        for w, value in ((self.meaning, rag.semantic),):
+            w.blockSignals(True)
+            w.setChecked(value)
+            w.blockSignals(False)
+        self.meaning_model.setCurrentIndex(max(0, self.meaning_model.findData(rag.semantic_model)))
+        if self.semantic is None:
+            self.meaning_status.setText("")
+        elif rag.semantic:
+            self.meaning_status.setText("의미 검색: " + html.escape(self.semantic.status.summary()))
+        else:
+            self.meaning_status.setText("의미 검색: 꺼져 있어요 (낱말 검색만)")
 
     def _save(self, rollback) -> bool:
         try:
@@ -1334,8 +1399,40 @@ class DocumentsTab(QWidget):
         self.reindex_requested.emit()
         QMessageBox.information(self, "방부", "다시 읽기 시작했어요. 잠시 뒤 '새로고침'을 눌러 확인해 주세요.")
 
+    def _toggle_meaning(self, on: bool) -> None:
+        previous = self.settings.rag.semantic
+        self.settings.rag.semantic = on
+
+        def rollback():
+            self.settings.rag.semantic = previous
+        if self._save(rollback) and on:
+            self.reindex_requested.emit()          # 바로 벡터 만들기 시작
+        self.refresh()
+
+    def _change_meaning_model(self, *_args) -> None:
+        previous = self.settings.rag.semantic_model
+        model = self.meaning_model.currentData()
+        if model == previous:
+            return
+        self.settings.rag.semantic_model = model
+
+        def rollback():
+            self.settings.rag.semantic_model = previous
+        if self._save(rollback) and self.settings.rag.semantic:
+            self.reindex_requested.emit()          # 모델이 바뀌면 벡터를 새로 만듦
+        self.refresh()
+
     def _try_search(self) -> None:
-        hits = self.index.search(self.query.text(), k=5)
+        use = self.semantic if (self.settings.rag.semantic and self.semantic is not None and self.semantic.ready) else None
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            hits = self.index.search(self.query.text(), k=5, semantic=use)
+        except Exception as e:   # 의미 검색 모델 문제
+            hits = self.index.search(self.query.text(), k=5)
+            use = None
+            self.meaning_status.setText(f"⚠ 의미 검색 실패, 낱말 검색만 했어요: {html.escape(str(e))}")
+        finally:
+            QGuiApplication.restoreOverrideCursor()
         if not hits:
             self.results.setText("찾은 내용이 없어요.")
             return
@@ -1344,7 +1441,8 @@ class DocumentsTab(QWidget):
             preview = html.escape(h.text[:160]).replace("\n", " ")
             rows.append(f"<b>{html.escape(Path(h.path).name)}</b> ({h.start_line}~{h.end_line}줄) "
                         f"<span style='color:#7a8a89'>{preview}…</span>")
-        self.results.setText("<br>".join(rows))
+        how = "낱말 + 뜻" if use else "낱말"
+        self.results.setText(f"<span style='color:#7a8a89'>검색 방식: {how}</span><br>" + "<br>".join(rows))
 
 
 # ── 일반 탭 ───────────────────────────────────────────────

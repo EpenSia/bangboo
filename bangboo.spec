@@ -57,8 +57,9 @@ datas = [
     (str(ROOT / "assets"), "assets"),                                    # 기본 캐릭터 그림, 아이콘
     (str(ROOT / "config" / "settings.example.json"), "config"),          # 첫 실행 때 사용자 폴더로 복사
 ] + copy_metadata("keyring")                                             # keyring이 백엔드를 찾을 때 필요
-# 음성 명령(faster-whisper: ctranslate2 DLL, 토크나이저, VAD 파일)과 Edge 목소리. 모델 파일은 묶지 않음(처음 쓸 때 내려받음)
-for pkg in ("faster_whisper", "ctranslate2", "tokenizers", "edge_tts"):
+# 음성 명령(faster-whisper: ctranslate2 DLL, 토크나이저, VAD 파일), Edge 목소리, 의미 검색(fastembed·onnxruntime).
+# 모델 파일은 묶지 않음(처음 쓸 때 내려받음)
+for pkg in ("faster_whisper", "ctranslate2", "tokenizers", "edge_tts", "fastembed", "onnxruntime"):
     optional(pkg)
 
 a = Analysis(

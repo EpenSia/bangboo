@@ -173,7 +173,7 @@ class SettingsDialog(QDialog):
     def __init__(self, store: KeyStore, settings: Settings, appearance: AppearanceStore,
                  scanner: SecurityScanner, parent=None, first_run: bool = False, defender=None,
                  index=None, indexer_running=lambda: False, usage=None, list_voices=None, list_edge_voices=None,
-                 mic_level=None):
+                 mic_level=None, semantic=None):
         super().__init__(parent)
         self.setWindowTitle("방부 설정")
         self.setMinimumWidth(560)
@@ -219,7 +219,7 @@ class SettingsDialog(QDialog):
         self.cleanup_tab.cleanup_changed.connect(self.cleanup_changed)
         self.tabs.addTab(self.cleanup_tab, TAB_CLEANUP)
         if index is not None:
-            self.docs_tab = DocumentsTab(settings, index, indexer_running)
+            self.docs_tab = DocumentsTab(settings, index, indexer_running, semantic)
             self.docs_tab.rag_changed.connect(self.rag_changed)
             self.docs_tab.reindex_requested.connect(self.reindex_requested)
             self.tabs.addTab(self.docs_tab, TAB_RAG)

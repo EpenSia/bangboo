@@ -28,7 +28,7 @@ from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
     SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
-    TAB_SECURITY, TAB_WEB,
+    TAB_LISTEN, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
     settings_target,
@@ -54,6 +54,7 @@ from logic_core.proactive import (
     BreakReminderTrigger, DailyBriefingTrigger, LonelyTrigger, LowEnergyTrigger, WeatherLine, greeting_text,
 )
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
+from logic_core.rag.semantic import SemanticIndex
 from logic_core.rag.index import DocumentIndex
 from logic_core.security.assistant import SecurityTrigger, register_security_tools
 from logic_core.security.defender import DefenderStatusCache, DefenderTrigger
@@ -138,6 +139,12 @@ class BangbooApp(QObject):
         self._warm_timer.setSingleShot(True)
         self._warm_timer.timeout.connect(self._warm_voice)
         self._warm_timer.start(20_000)                 # 켜고 조금 뒤 (첫 인사·키 확인과 겹치지 않게)
+        # ── 대답이 너무 늦으면 원인 기록 ──
+        self._busy_since = time.monotonic()
+        self._stack_dumped = False
+        self._busy_timer = QTimer(self)
+        self._busy_timer.timeout.connect(self._watch_busy)
+        self._busy_timer.start(10_000)
         # ── 음성 명령: "방부야, ~해줘" (켜져 있을 때만 마이크를 씀) ──
         self.mic: MicListener | None = None
         self.listen_status = "꺼져 있어요"
@@ -151,8 +158,10 @@ class BangbooApp(QObject):
         register_security_tools(tools, self.scanner, self.defender)
         # ── 문서 검색 (RAG): 방부 자신의 data 폴더(기억·보안 기록)는 절대 색인하지 않음 ──
         self.doc_index = DocumentIndex()
-        self.indexer = RagIndexer(self.doc_index, lambda: self.settings.rag, exclude=[Path("data")])
-        register_rag_tools(tools, self.doc_index, lambda: self.settings.rag)
+        self.semantic = SemanticIndex()                     # 의미 검색 벡터 (data/rag/vectors.*)
+        self.indexer = RagIndexer(self.doc_index, lambda: self.settings.rag, exclude=[Path("data")],
+                                  semantic=self.semantic)
+        register_rag_tools(tools, self.doc_index, lambda: self.settings.rag, self.semantic)
         if self.settings.rag.enabled:
             self.indexer.start()
         self.core = LogicCore(
@@ -267,7 +276,8 @@ class BangbooApp(QObject):
 
     def _open_settings_tool(self) -> Tool:
         """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
-        tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_APPEARANCE, TAB_APPS, TAB_WEB, TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
+        tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_VOICE, TAB_LISTEN, TAB_APPEARANCE, TAB_APPS, TAB_WEB,
+                TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
 
         def run(args: dict) -> str:
             tab = args.get("tab") if args.get("tab") in tabs else ""
@@ -299,6 +309,7 @@ class BangbooApp(QObject):
             self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
                                                   first_run=first_run, defender=self.defender,
                                                   index=self.doc_index, indexer_running=lambda: self.indexer.running,
+                                                  semantic=self.semantic,
                                                   usage=self.usage, list_voices=WindowsEngine().voices,
                                                   list_edge_voices=EdgeEngine().voices,
                                                   mic_level=lambda: self.mic.level if self.mic and self.mic.running else 0.0)
@@ -573,9 +584,25 @@ class BangbooApp(QObject):
                       "(알림·보안 감시·청소는 계속해요)", "sleepy")
             return
         self.window.set_busy(True)
+        self._busy_since = time.monotonic()
+        self._stack_dumped = False
         example = make_example(self.core.profile.voice_pack())
         self.window.show_thinking(f"{example}…?" if example else "")
         self.talk_requested.emit(text)
+
+    def _watch_busy(self) -> None:
+        """대답이 45초 넘게 안 오면, 어디서 멈췄는지 모든 스레드의 위치를 로그에 남긴다 (한 번만)."""
+        if not self.window.busy or self._stack_dumped or time.monotonic() - self._busy_since < 45:
+            return
+        self._stack_dumped = True
+        import traceback
+        names = {t.ident: t.name for t in threading.enumerate()}
+        lines = []
+        for ident, frame in sys._current_frames().items():
+            lines.append(f"--- 스레드 {names.get(ident, ident)} ---")
+            lines += [l.rstrip() for l in traceback.format_stack(frame)[-12:]]
+        log.warning("대답이 45초 넘게 늦어짐 — 스레드 위치:\n%s", "\n".join(lines))
+        self.window.show_thinking("조금 오래 걸리고 있어요…")
 
     @Slot(object)
     def _on_reply(self, reply) -> None:

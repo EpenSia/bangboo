@@ -34,6 +34,11 @@ class FileFacts:
     autorun_kind: str | None = None # 자동 실행 항목 / 예약 작업 / 서비스
     running: bool = False           # 지금 실행 중
     cpu_percent: float | None = None   # 주인이 쉬는 동안 계속 쓴 CPU (%)
+    gpu_percent: float | None = None   # 주인이 쉬는 동안 계속 쓴 GPU (%)
+    ioc: str | None = None             # 알려진 악성 목록과 일치한 내용 (해시·IP·도메인)
+    network: str | None = None         # 연결된 인터넷 주소 (예: 203.0.113.5:443)
+    chain_score: int = 0               # '무엇이 실행했나' 규칙 점수 (behavior.chain_risk)
+    chain_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -130,6 +135,23 @@ def assess(f: FileFacts) -> Assessment:
         score += 3
         reasons.append(f"주인이 PC를 쉬는 동안 CPU를 평균 {f.cpu_percent:.0f}%나 쓰고 있어요 "
                        "(몰래 코인을 캐는 채굴 프로그램의 대표적인 특징)")
+
+    if f.gpu_percent is not None:
+        score += 3
+        reasons.append(f"주인이 PC를 쉬는 동안 그래픽카드(GPU)를 평균 {f.gpu_percent:.0f}%나 쓰고 있어요 "
+                       "(그래픽카드로 코인을 캐는 채굴 프로그램의 대표적인 특징)")
+
+    if f.chain_score:
+        score += f.chain_score
+        reasons = f.chain_reasons + reasons          # 가장 중요한 이유를 맨 앞에
+
+    if f.network:
+        score += 1
+        reasons.append(f"인터넷에 연결돼 있어요 ({f.network})")
+
+    if f.ioc:
+        score += 10
+        reasons.insert(0, f"알려진 악성 목록(IoC)과 일치해요: {f.ioc}")
 
     level = "high" if score >= LEVEL_HIGH else "medium" if score >= LEVEL_MEDIUM else "low"
     return Assessment(score=score, level=level, reasons=reasons, kind=kind)

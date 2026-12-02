@@ -19,6 +19,9 @@ def offline_probes(**overrides) -> Probes:
         services=lambda: {},
         processes=lambda: [],
         idle_seconds=lambda: 0.0,
+        gpu_usage=lambda: {},
+        connections=lambda: [],
+        dns_cache=lambda: {},
         kill=lambda pid: (_ for _ in ()).throw(AssertionError("테스트에서 진짜 프로그램을 끄려고 함")),
         cpu_count=4,
     )

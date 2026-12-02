@@ -133,6 +133,16 @@ class ProcInfo:
     name: str
     path: str | None          # 실행 파일 경로 (권한이 없으면 None)
     cpu_seconds: float        # 지금까지 쓴 CPU 시간 (초)
+    parent_pid: int | None = None     # 이 프로그램을 실행한 프로그램
+    command_line: str | None = None   # 실행할 때 준 명령 (권한이 없으면 None)
+
+
+@dataclass(frozen=True)
+class Connection:
+    """인터넷 연결 하나 (TCP, 연결된 상태)."""
+    pid: int
+    remote_ip: str
+    remote_port: int
 
 
 def run_powershell_json(script: str, timeout: int = 60):
@@ -179,9 +189,10 @@ def read_services() -> dict[str, str] | None:
 
 
 def read_processes() -> list[ProcInfo] | None:
-    """실행 중인 프로세스 목록 (CPU 사용 시간 포함). 확인 못 하면 None."""
+    """실행 중인 프로세스 목록 (CPU 사용 시간, 실행한 프로그램, 명령 포함). 확인 못 하면 None."""
     data = run_powershell_json(
-        "Get-Process | Select-Object Id, ProcessName, Path, @{n='Cpu';e={[double]$_.CPU}} | ConvertTo-Json -Compress",
+        "Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine, "
+        "@{n='Cpu';e={([double]$_.KernelModeTime + [double]$_.UserModeTime) / 1e7}} | ConvertTo-Json -Compress",
         timeout=30,
     )
     if data is None:
@@ -189,11 +200,81 @@ def read_processes() -> list[ProcInfo] | None:
     procs = []
     for d in _as_list(data):
         try:
-            procs.append(ProcInfo(int(d["Id"]), str(d.get("ProcessName") or ""), d.get("Path") or None,
-                                  float(d.get("Cpu") or 0.0)))
+            name = str(d.get("Name") or "")
+            if name.lower().endswith(".exe"):
+                name = name[:-4]
+            cmd = d.get("CommandLine")
+            procs.append(ProcInfo(int(d["ProcessId"]), name, d.get("ExecutablePath") or None,
+                                  float(d.get("Cpu") or 0.0), int(d.get("ParentProcessId") or 0) or None,
+                                  str(cmd)[:1000] if cmd else None))
         except (KeyError, TypeError, ValueError):
             continue
     return procs
+
+
+def read_gpu_usage() -> dict[int, float] | None:
+    """프로세스별 GPU 사용률(%) — 엔진(3D·Compute·Video…) 중 가장 많이 쓰는 값. 확인 못 하면 None.
+    성능 카운터 이름('GPU Engine')은 Windows 언어에 따라 번역될 수 있어서, 이름이 바뀌지 않는 WMI 클래스로 읽는다."""
+    data = run_powershell_json(
+        "Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.UtilizationPercentage -gt 1 } | "
+        "ForEach-Object { [pscustomobject]@{ I = $_.Name; V = [double]$_.UtilizationPercentage } } | ConvertTo-Json -Compress",
+        timeout=20,
+    )
+    if data is None:
+        return None
+    return gpu_by_pid(_as_list(data))
+
+
+def gpu_by_pid(samples: list[dict]) -> dict[int, float]:
+    """'pid_1234_luid_0x..._engtype_Compute_0' 같은 이름 → {1234: 최대 사용률}."""
+    usage: dict[int, float] = {}
+    for d in samples:
+        name = str(d.get("I") or "")
+        if not name.startswith("pid_"):
+            continue
+        try:
+            pid = int(name.split("_")[1])
+            value = float(d.get("V") or 0)
+        except (IndexError, ValueError):
+            continue
+        usage[pid] = max(usage.get(pid, 0.0), min(100.0, value))
+    return usage
+
+
+def read_connections() -> list[Connection] | None:
+    """연결된 TCP 연결 (어느 프로그램이 어디에). 확인 못 하면 None."""
+    data = run_powershell_json(
+        "Get-NetTCPConnection -State Established -ErrorAction SilentlyContinue | "
+        "Select-Object OwningProcess, RemoteAddress, RemotePort | ConvertTo-Json -Compress",
+        timeout=20,
+    )
+    if data is None:
+        return None
+    out = []
+    for d in _as_list(data):
+        try:
+            out.append(Connection(int(d["OwningProcess"]), str(d["RemoteAddress"]), int(d["RemotePort"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def read_dns_cache() -> dict[str, set[str]] | None:
+    """최근에 찾아본 도메인 {IP: {도메인, …}} — 연결된 IP가 어떤 도메인이었는지 알기 위해. 확인 못 하면 None."""
+    data = run_powershell_json(
+        "Get-DnsClientCache -ErrorAction SilentlyContinue | Where-Object { $_.Type -in 1, 28 } | "
+        "Select-Object Entry, Data | ConvertTo-Json -Compress",
+        timeout=20,
+    )
+    if data is None:
+        return None
+    out: dict[str, set[str]] = {}
+    for d in _as_list(data):
+        ip, name = str(d.get("Data") or ""), str(d.get("Entry") or "").lower().rstrip(".")
+        if ip and name:
+            out.setdefault(ip, set()).add(name)
+    return out
 
 
 def read_idle_seconds() -> float | None:
@@ -235,5 +316,8 @@ class Probes:
     services: Callable[[], dict[str, str] | None] = read_services
     processes: Callable[[], list[ProcInfo] | None] = read_processes
     idle_seconds: Callable[[], float | None] = read_idle_seconds
+    gpu_usage: Callable[[], dict[int, float] | None] = read_gpu_usage
+    connections: Callable[[], list[Connection] | None] = read_connections
+    dns_cache: Callable[[], dict[str, set[str]] | None] = read_dns_cache
     kill: Callable[[int], None] = terminate_process
     cpu_count: int = os.cpu_count() or 1
