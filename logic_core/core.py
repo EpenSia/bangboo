@@ -41,7 +41,11 @@ TOOL_RULES = """도구 사용 규칙:
 - 할 수 없는 일(도구가 없는 일)은 할 수 있는 척하지 않는다.
 - 앱 실행처럼 PC에 변화를 주는 도구는 주인이 그 일을 분명하게 요청했을 때만 쓴다. 요청이 애매하면 도구를 쓰지 말고 먼저 물어본다.
 - 대화 기록의 [사용한 도구: ...] 표시는 그때 실제로 도구를 써서 얻은 결과라는 뜻이다. 이미 한 일을 다시 하지 않는다.
-- 주인이 같은 일을 다시 해 달라고 하거나 최신 정보를 원할 때만 도구를 다시 쓴다."""
+- 주인이 같은 일을 다시 해 달라고 하거나 최신 정보를 원할 때만 도구를 다시 쓴다.
+- 기억: [관련된 지난 일]에는 지금 말과 관련 있어 보이는 일 몇 개만 보인다. 저장된 기억은 더 있을 수 있다.
+  주인이 기억을 묻거나('내 생일 알아?', '뭐 기억해?'), 잊어 달라고 하거나, 예전에 말한 것을 언급하면 search_memory로 먼저 찾아본다.
+  찾아보지 않고 '그런 기억은 없다'고 단정하지 않는다. 기억에 있는 내용을 '지어낸 것'이라고 말하지 않는다.
+- 잊어 달라는 말에는 먼저 판단하지 말고 forget_memory를 쓴다 (지울 것이 없으면 도구가 알려 준다)."""
 
 OUTPUT_RULES = f"""도구 사용이 모두 끝난 뒤 마지막 답은 반드시 아래 JSON 하나만 출력한다. 다른 글은 쓰지 않는다.
 {{
@@ -58,7 +62,8 @@ remember 규칙:
 - fact: 이름, 좋아하는 것, 하는 일처럼 잘 안 바뀌는 정보와, '근황: 이직 준비 중'처럼 한동안 이어지는 주인의 상황. 이미 아는 항목이 바뀌었으면 같은 key로 새 값을 넣는다.
 - episode: 시험을 봤다, 여행을 다녀왔다, 아팠다처럼 한 번 일어난 사건으로, 나중에 안부를 물을 만한 것.
 - [주인에 대해 아는 것]이나 [관련된 지난 일]에 이미 있는 내용은 다시 담지 않는다.
-- 방부 자신의 말이나 추측, 도구 결과(날씨 등)는 담지 않는다."""
+- 방부 자신의 말이나 추측, 도구 결과(날씨 등)는 담지 않는다.
+- 주인이 잊어 달라고 한 것(forget_memory로 지운 것)은 다시 담지 않는다."""
 
 
 # ── LLM 연결부 ────────────────────────────────────────────
@@ -272,7 +277,8 @@ class LogicCore:
         # 1~2. 시간 경과 반영 후 프롬프트 조립
         self.state.tick(now)
         system = self.build_system_prompt(user_text, now)
-        messages = self.memory.short.to_messages() + [{"role": "user", "content": user_text}]
+        with self.memory.lock:
+            messages = self.memory.short.to_messages() + [{"role": "user", "content": user_text}]
 
         # 3~4. LLM 호출(+도구) + 검증
         resp, used = self._run_llm(system, messages)
@@ -284,13 +290,14 @@ class LogicCore:
             self.state.apply_event("task_done" if all(u["ok"] for u in used) else "task_fail", now)
         emotion = data["emotion"] or self.state.emotion()
 
-        # 6. 기억 저장
-        remembered = self._store_memories(data["remember"], now)
+        # 6. 기억 저장 (기억 관리 탭이 동시에 고칠 수 있어서 잠금)
+        with self.memory.lock:
+            remembered = self._store_memories(data["remember"], now)
 
-        # 단기 기억: 주인 말 + 방부 말의 '뜻' + 사용한 도구 요약
-        # (도구 요약이 없으면 다음 턴의 LLM이 '도구 없이 지어낸 말'로 오해해서 같은 일을 다시 함)
-        self.memory.short.add("user", user_text)
-        self.memory.short.add("assistant", summarize_tools(used) + data["subtitle"])
+            # 단기 기억: 주인 말 + 방부 말의 '뜻' + 사용한 도구 요약
+            # (도구 요약이 없으면 다음 턴의 LLM이 '도구 없이 지어낸 말'로 오해해서 같은 일을 다시 함)
+            self.memory.short.add("user", user_text)
+            self.memory.short.add("assistant", summarize_tools(used) + data["subtitle"])
 
         self.save()
 

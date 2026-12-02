@@ -176,6 +176,7 @@ def test_focus_tool(timer, clock):
     out = tool.func({"action": "start", "minutes": 50, "break_minutes": 10, "task": "코딩 테스트"})
     assert "'코딩 테스트' 50분 집중 시작" in out and timer.session.dnd_before is False
     assert "남았어요" in tool.func({"action": "status"})
+    assert tool.action_text({"action": "status"}) == ""          # 상태 보기는 말풍선 알림 없이
     clock.add(minutes=20)
     assert "멈췄어요" in tool.func({"action": "pause"})
     assert "다시 시작" in tool.func({"action": "resume"})

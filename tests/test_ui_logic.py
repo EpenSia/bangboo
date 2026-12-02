@@ -104,7 +104,7 @@ def test_wants_settings(text):
 
 @pytest.mark.parametrize("text", [
     "알람 설정해줘", "오늘 날씨 어때?", "설정이 뭐야?", "메모장 켜줘", "옵션이 몇 개야?",
-    "설정 바꿨어", "기본 설정값이 궁금해", "", "/memory",
+    "설정 바꿨어", "기본 설정값이 궁금해", "", "/state",
 ])
 def test_not_settings(text):
     assert not wants_settings(text)

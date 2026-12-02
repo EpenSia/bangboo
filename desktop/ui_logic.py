@@ -125,6 +125,7 @@ TAB_GENERAL = "일반"
 TAB_VOICE = "목소리"
 TAB_LISTEN = "음성 명령"
 TAB_MCP = "MCP"
+TAB_MEMORY = "기억"
 
 # 메뉴 '빠른 부탁': (메뉴 이름, 방부에게 보낼 말) — 입력창에 친 것과 똑같이 처리됨
 QUICK_ACTIONS = [
@@ -135,7 +136,7 @@ QUICK_ACTIONS = [
 ]
 
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
-TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN, "/mcp": TAB_MCP}   # 특정 탭을 바로 여는 명령
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN, "/mcp": TAB_MCP, "/memory": TAB_MEMORY, "/기억": TAB_MEMORY}   # 특정 탭을 바로 여는 명령
 
 _SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
 _SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
@@ -149,6 +150,7 @@ _SETTINGS_PATTERN = re.compile(
 # 특정 탭을 바로 여는 말: "말투 고양이로 바꿔줘", "외형 바꾸고 싶어", "API 키 변경할래"
 _CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여|줄여|줄이|키워|키우|높여|낮춰)"
 _TAB_NOUNS = [
+    (TAB_MEMORY, r"(?:기억\s*(?:목록|관리|탭|설정)|기억\s*창)"),
     (TAB_MCP, r"(?:mcp|엠씨피|도구\s*서버)"),
     # 음성 명령 탭: "호출어 바꿔줘", "음성 명령 설정 열어줘", "마이크 설정 열어줘"
     (TAB_LISTEN, r"(?:호출어|부르는\s*이름|음성\s*(?:명령|인식)|마이크|음성\s*호출)"),
@@ -212,6 +214,18 @@ def voice_toggle(text: str) -> bool | None:
     if not m:
         return None
     return m.group(1) in ("켜", "켤")
+
+
+CHAT_LOG_COMMANDS = {"/log", "/로그", "/대화", "/history"}
+_CHAT_LOG = re.compile(r"(?:대화|채팅|말한)\s*(?:기록|로그|내역)\s*(?:창)?\s*(?:을|를|좀)?\s*(?:좀\s*)?(?:열|켜|띄|보여)")
+
+
+def wants_chat_log(text: str) -> bool:
+    """'/log', '대화 기록 보여줘', '대화 로그 열어줘' → 대화 기록 창 (LLM을 거치지 않음)."""
+    t = text.strip()
+    if not t:
+        return False
+    return t.split()[0].lower() in CHAT_LOG_COMMANDS or bool(_CHAT_LOG.search(t))
 
 
 def settings_target(text: str) -> str | None:

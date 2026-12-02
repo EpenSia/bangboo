@@ -32,6 +32,8 @@ class Tool:
     permission: Permission = "free"
     # notify/approve일 때 주인에게 보여 줄 문장 (예: "'메모장'을 실행할게요.")
     describe_action: Callable[[dict], str] | None = None
+    # approve 도구라도 이번 인자로는 허락이 필요 없을 때 False (예: 지울 기억이 하나도 없을 때)
+    needs_approval: Callable[[dict], bool] | None = None
 
     def action_text(self, args: dict) -> str:
         if self.describe_action:
@@ -114,11 +116,13 @@ class ToolRegistry:
         if tool is None:
             return ToolResult(f"없는 도구예요: {name}", is_error=True)
 
-        if tool.permission == "approve":
+        if tool.permission == "approve" and (tool.needs_approval is None or tool.needs_approval(args)):
             if not approver(tool.action_text(args)):
                 return ToolResult("주인이 허락하지 않아서 실행하지 않았어요.")
         elif tool.permission == "notify":
-            notifier(tool.action_text(args))
+            text = tool.action_text(args)
+            if text:                      # 빈 글이면 알리지 않음 (예: 집중 모드 '상태 보기'처럼 읽기만 할 때)
+                notifier(text)
 
         try:
             result = tool.func(args)

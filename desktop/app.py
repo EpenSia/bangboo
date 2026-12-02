@@ -27,7 +27,7 @@ from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
-    QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
+    QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_MEMORY, wants_chat_log, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
     TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
@@ -35,6 +35,7 @@ from desktop.ui_logic import (
     voice_toggle,
 )
 from desktop.listen import MicListener
+from desktop.chatlog_window import ChatLogWindow
 from desktop.clipboard_bridge import ClipboardBridge, GuiCaller
 from desktop.screen_watch import ForegroundTracker, OwnWindowHider
 from desktop.voice import VoicePlayer
@@ -71,6 +72,8 @@ from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
 from logic_core.browser import make_current_page_tool
+from logic_core.chatlog import ChatLog
+from logic_core.memory_admin import MemoryEditor, make_forget_tool, make_search_memory_tool
 from logic_core.focus import FocusTimer, make_focus_tool, minutes_text, parse_focus_command, start_text
 from logic_core.clipboard import make_clipboard_tools
 from logic_core.screen import ScreenSettings, encode as encode_image, make_screen_tool
@@ -89,6 +92,7 @@ APP_HELP = [
     ("/general", "설정 창의 '일반' 탭 열기 (자동 실행, 모델, 예산, 알림 규칙)"),
     ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
+    ("/log", "대화 기록 창 열기 (켜 있는 동안 오간 말, 끄면 사라짐. '대화 기록 보여줘'도 같음)"),
     ("/focus", "집중 모드: /focus 25 (25분+휴식 5분), /focus 50 10 4 (50분·10분 4번), /focus stop·pause·resume"),
     ("/mute", "목소리(소리) 켜기·끄기 (/voice: 설정 창의 '목소리' 탭)"),
     ("/listen", "음성 명령(\"방부야, ~해줘\") 켜기·끄기 (/mic: 설정 창의 '음성 명령' 탭)"),
@@ -120,12 +124,15 @@ class BangbooApp(QObject):
     settings_requested = Signal(str)   # 작업자 스레드(open_settings 도구) → UI 스레드 (열 탭 이름)
     mcp_status_changed = Signal()      # MCP 연결 스레드 → UI 스레드 (설정 탭 새로고침)
     focus_changed = Signal()           # 작업자 스레드(focus_mode 도구) → UI 스레드 (표시·방해 금지 맞추기)
+    memory_changed = Signal()          # 작업자 스레드(forget_memory 도구) → UI 스레드 (기억 탭 새로고침)
 
     def __init__(self, app: QApplication):
         super().__init__()
         self.app = app
         self.debug = False
         self._dialogs = []   # 열려 있는 결과 창 (참조를 잡아 두지 않으면 바로 사라짐)
+        self.chatlog = ChatLog()             # 대화 기록: 켜 있는 동안만 메모리에 (끄면 사라짐, 파일에 안 씀)
+        self.chatlog_window: ChatLogWindow | None = None
         self.window = CharacterWindow()
         self.bridge = ApprovalBridge()
         self.store = KeyStore()
@@ -202,6 +209,12 @@ class BangbooApp(QObject):
             profile=self.settings.character,
         )
 
+        # ── 기억 관리: 설정 창 '기억' 탭, "그거 잊어줘" ──
+        self.memory_editor = MemoryEditor(lambda: self.core.memory, self.core.data_dir / "memory")
+        tools.register(make_forget_tool(self.memory_editor, on_change=self.memory_changed.emit))
+        tools.register(make_search_memory_tool(self.memory_editor))
+        self.memory_changed.connect(self._refresh_memory_tab)
+
         # ── LLM 호출은 별도 스레드에서 ──
         self.worker_thread = QThread()
         self.worker = TalkWorker(self.core)
@@ -213,7 +226,7 @@ class BangbooApp(QObject):
         self.worker_thread.start()
 
         self.bridge.ask.connect(self._ask_approval)
-        self.bridge.notice.connect(self.window.show_notice)
+        self.bridge.notice.connect(self._notice)
         self.settings_requested.connect(self.open_settings)
 
         # ── 트레이 ──
@@ -330,7 +343,7 @@ class BangbooApp(QObject):
     def _open_settings_tool(self) -> Tool:
         """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
         tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_VOICE, TAB_LISTEN, TAB_APPEARANCE, TAB_APPS, TAB_WEB,
-                TAB_SECURITY, TAB_CLEANUP, TAB_RAG, TAB_MCP]
+                TAB_SECURITY, TAB_CLEANUP, TAB_RAG, TAB_MCP, TAB_MEMORY]
 
         def run(args: dict) -> str:
             tab = args.get("tab") if args.get("tab") in tabs else ""
@@ -345,7 +358,8 @@ class BangbooApp(QObject):
                 "즐겨찾기 사이트·브라우저·문서 폴더를 바꾸고 싶어 하거나(웹·문서 탭), "
                 "보안 감시를 켜거나 감시 폴더·격리 파일을 관리하고 싶어 하거나(보안 탭), "
                 "자동 청소를 설정하고 싶어 하거나(청소 탭), 문서 검색 폴더를 등록하고 싶어 하거나(문서 검색 탭), "
-                "모델·예산·알림 규칙·자동 실행을 바꾸고 싶어 할 때(일반 탭) 쓴다."
+                "모델·예산·알림 규칙·자동 실행을 바꾸고 싶어 하거나(일반 탭), "
+                "방부가 기억하는 것을 보거나 고치고 싶어 할 때(기억 탭) 쓴다."
             ),
             input_schema={
                 "type": "object",
@@ -362,7 +376,7 @@ class BangbooApp(QObject):
             self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
                                                   first_run=first_run, defender=self.defender,
                                                   index=self.doc_index, indexer_running=lambda: self.indexer.running,
-                                                  semantic=self.semantic, mcp=self.mcp,
+                                                  semantic=self.semantic, mcp=self.mcp, memory=self.memory_editor,
                                                   usage=self.usage, list_voices=WindowsEngine().voices,
                                                   list_edge_voices=EdgeEngine().voices,
                                                   mic_level=lambda: self.mic.level if self.mic and self.mic.running else 0.0)
@@ -433,6 +447,7 @@ class BangbooApp(QObject):
     # ── 말하기 ────────────────────────────────────────────
     def _say(self, subtitle: str, emotion: str, alarm: bool = False) -> None:
         """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이). 목소리를 켰으면 소리도."""
+        self.chatlog.add("bangboo", subtitle)
         pack = self.core.profile.voice_pack()
         speech = make_speech(subtitle, emotion, pack)
         self.window.say(speech, subtitle, emotion)
@@ -538,7 +553,7 @@ class BangbooApp(QObject):
             self._say("네, 말씀하세요!", "happy")
             return
         if self.window.busy:
-            self.window.show_notice("아직 앞의 말을 생각하고 있어요. 조금 뒤에 다시 불러 주세요.")
+            self._notice("아직 앞의 말을 생각하고 있어요. 조금 뒤에 다시 불러 주세요.")
             return
         self.window.show_notice(f"🎤 \"{heard.text}\"")
         self._on_message(heard.text)
@@ -550,7 +565,7 @@ class BangbooApp(QObject):
             self.settings.save()
         except (ValueError, OSError) as e:
             li.enabled = not li.enabled
-            self.window.show_notice(str(e))
+            self._notice(str(e))
             return
         self._on_listen_changed()
         if self.settings_dialog and self.settings_dialog.listen_tab:
@@ -619,7 +634,7 @@ class BangbooApp(QObject):
             self.settings.save()
         except (ValueError, OSError) as e:
             tts.enabled = not tts.enabled
-            self.window.show_notice(str(e))
+            self._notice(str(e))
             return
         self._on_tts_changed()
         if self.settings_dialog and self.settings_dialog.voice_tab:
@@ -629,6 +644,10 @@ class BangbooApp(QObject):
     # ── 대화 ──────────────────────────────────────────────
     @Slot(str)
     def _on_message(self, text: str) -> None:
+        self.chatlog.add("user", text)
+        if wants_chat_log(text):                        # "/log", "대화 기록 보여줘"
+            self.open_chat_log()
+            return
         # "설정창 켜줘", "/option" 등: LLM 없이 바로 처리 (키가 잘못됐을 때도 열려야 함)
         want_voice = voice_toggle(text)                 # "목소리 켜줘", "소리 꺼줘"
         if want_voice is not None:
@@ -681,6 +700,14 @@ class BangbooApp(QObject):
         log.info("대답 도착 (%.1f초, 자막 %d글자)", time.monotonic() - self._busy_since, len(reply.subtitle or ""))
         if reply.tools_used:   # 무슨 도구를 썼는지만 기록 (대화 내용은 기록하지 않음)
             log.info("도구: %s", ", ".join(f"{u['name']}({'성공' if u['ok'] else '실패'})" for u in reply.tools_used))
+        if reply.tools_used:
+            self.chatlog.add("tool", summarize_tools(reply.tools_used).strip())
+        self.chatlog.add("bangboo", reply.subtitle)
+        if reply.remembered:
+            self.chatlog.add("tool", "기억함: " + " / ".join(
+                f"{r.get('key')}: {r.get('value')}" if r.get("type") == "fact" else str(r.get("text"))
+                for r in reply.remembered))
+            self._refresh_memory_tab()
         subtitle = reply.subtitle
         if self.debug and reply.tools_used:
             subtitle += "\n" + summarize_tools(reply.tools_used).strip()
@@ -716,7 +743,7 @@ class BangbooApp(QObject):
             self.tray.showMessage("방부", "트레이 아이콘을 클릭하면 다시 나타나요.")
             return
         if cmd == "/usage":
-            self.window.show_notice(self.usage.summary())
+            self._notice(self.usage.summary())
             return
         if cmd == "/notice":
             # 조용한 시간·한도와 상관없이 지금 상태로 인사를 해 봄 (테스트용)
@@ -738,7 +765,7 @@ class BangbooApp(QObject):
             return
         if cmd == "/debug":
             self.debug = not self.debug
-            self.window.show_notice(f"디버그 {'켜짐: 말풍선에 사용한 도구를 같이 보여 줄게요.' if self.debug else '꺼짐'}")
+            self._notice(f"디버그 {'켜짐: 말풍선에 사용한 도구를 같이 보여 줄게요.' if self.debug else '꺼짐'}")
             return
         if cmd in SETTINGS_COMMANDS:   # wants_settings에서 먼저 처리되지만 안전하게 한 번 더
             self.open_settings()
@@ -748,9 +775,9 @@ class BangbooApp(QObject):
         self.window.set_emotion(self.core.state.emotion())   # /energy 등으로 상태가 바뀌었을 수 있음
         if needs_dialog(result):
             self._show_dialog(cmd, result)
-            self.window.show_notice(f"{cmd} 결과를 창으로 띄워 뒀어요.")
+            self._notice(f"{cmd} 결과를 창으로 띄워 뒀어요.")
         else:
-            self.window.show_notice(result)
+            self._notice(result)
 
     def _show_dialog(self, title: str, text: str) -> None:
         box = QMessageBox(QMessageBox.Icon.NoIcon, f"방부 {title}", text, QMessageBox.StandardButton.Ok, self.window)
@@ -762,7 +789,9 @@ class BangbooApp(QObject):
     @Slot(str)
     def _ask_approval(self, message: str) -> None:
         answer = QMessageBox.question(self.window, "방부가 허락을 구해요", f"{message}\n\n해도 될까요?")
-        self.bridge.answer(answer == QMessageBox.StandardButton.Yes)
+        ok = answer == QMessageBox.StandardButton.Yes
+        self.chatlog.add("approval", f"{message}\n→ {'허락함' if ok else '허락하지 않음'}")
+        self.bridge.answer(ok)
 
     # ── 트레이 / 메뉴 ─────────────────────────────────────
     def _menu_actions(self):
@@ -772,6 +801,7 @@ class BangbooApp(QObject):
             ("빠른 부탁", [(label, (lambda *_, t=text: self._quick(t))) for label, text in QUICK_ACTIONS]),
             self._focus_menu(),
             ("보이기 / 숨기기", self._toggle_window),
+            ("대화 기록", lambda *_: self.open_chat_log()),
             ("상태 보기", self._show_state),
             ("설정", lambda: self.open_settings()),
             ("방해 금지 끄기" if dnd else "방해 금지 켜기", self._toggle_dnd),
@@ -781,10 +811,29 @@ class BangbooApp(QObject):
             ("종료", self.quit),
         ]
 
+    @Slot(str)
+    def _notice(self, text: str) -> None:
+        """작은 알림 말풍선 (도구 알림·명령 결과 등). 대화 기록에도 남김."""
+        self.chatlog.add("notice", text)
+        self.window.show_notice(text)
+
+    def open_chat_log(self) -> None:
+        if self.chatlog_window is None:
+            self.chatlog_window = ChatLogWindow(self.chatlog, lambda: self.core.profile.name)
+        self.chatlog_window.show()
+        self.chatlog_window.raise_()
+        self.chatlog_window.activateWindow()
+
+    @Slot()
+    def _refresh_memory_tab(self) -> None:
+        tab = getattr(self.settings_dialog, "memory_tab", None) if self.settings_dialog else None
+        if tab is not None and tab.isVisible():
+            tab.reload()
+
     def _quick(self, text: str) -> None:
         """메뉴의 빠른 부탁: 주인이 입력창에 친 것과 똑같이 처리."""
         if self.window.busy:
-            self.window.show_notice("지금 다른 대답을 만드는 중이에요. 끝나면 다시 눌러 주세요.")
+            self._notice("지금 다른 대답을 만드는 중이에요. 끝나면 다시 눌러 주세요.")
             return
         self.window.show()
         self._on_message(text)
@@ -807,12 +856,12 @@ class BangbooApp(QObject):
 
     def _show_state(self) -> None:
         if self.window.busy:   # 작업자 스레드가 상태를 바꾸는 중이면 건드리지 않음
-            self.window.show_notice("지금 생각하는 중이라 잠시 뒤에 다시 봐 주세요.")
+            self._notice("지금 생각하는 중이라 잠시 뒤에 다시 봐 주세요.")
             return
         self.core.state.tick()
         self.window.show()
         self.window.set_emotion(self.core.state.emotion())
-        self.window.show_notice(self.core.state.to_prompt())
+        self._notice(self.core.state.to_prompt())
 
     # ── 능동 트리거 ───────────────────────────────────────
     @Slot()
@@ -937,10 +986,10 @@ class BangbooApp(QObject):
         try:
             self.focus.extend(minutes)
         except Exception as e:
-            self.window.show_notice(str(e))
+            self._notice(str(e))
             return
         self._sync_focus()
-        self.window.show_notice(f"{minutes}분 늘렸어요. {self.focus.status_text()}")
+        self._notice(f"{minutes}분 늘렸어요. {self.focus.status_text()}")
 
     def _focus_command(self, text: str) -> None:
         """/focus 명령과 메뉴: LLM 없이 바로 (API 비용 없음)."""
@@ -960,10 +1009,10 @@ class BangbooApp(QObject):
                 self.focus.resume()
                 message, emotion = f"다시 시작해요! {self.focus.status_text()}", "happy"
             else:
-                self.window.show_notice(self.focus.status_text())
+                self._notice(self.focus.status_text())
                 return
         except Exception as e:                    # ValueError(사용법), ToolError(이미 집중 중 등)
-            self.window.show_notice(str(e))
+            self._notice(str(e))
             return
         self._sync_focus()
         self.window.show()
@@ -986,6 +1035,9 @@ class BangbooApp(QObject):
 
     def quit(self) -> None:
         log.info("방부 종료")
+        if self.chatlog_window is not None:
+            self.chatlog_window.close()
+        self.chatlog.clear()                 # 대화 기록은 남기지 않음
         self.notice_timer.stop()
         self.reminder_timer.stop()
         self.focus_timer.stop()

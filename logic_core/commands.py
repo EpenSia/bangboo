@@ -43,7 +43,7 @@ def parse_energy_command(text: str) -> float | None:
 COMMON_HELP = [
     ("/help", "도움말"),
     ("/state", "방부 상태 보기"),
-    ("/memory", "방부가 기억하는 것 보기"),
+    ("/memory", "방부가 기억하는 것 보기 (상주 앱에서는 설정 창 '기억' 탭이 열려요)"),
     ("/tools", "방부가 할 수 있는 일 보기"),
     ("/energy", "에너지 보기 (테스트용 충전: /energy charge full, /energy charge 50%)"),
     ("/reminders", "등록된 알림 보기 (지우기: /reminders cancel r1)"),

@@ -389,7 +389,7 @@ def make_focus_tool(
             return f"{m}분 집중 모드를 시작할게요."
         return {"stop": "집중 모드를 끝낼게요.", "pause": "집중 타이머를 잠깐 멈출게요.",
                 "resume": "집중 타이머를 다시 시작할게요.", "extend": "집중 시간을 늘릴게요."}.get(
-            action, "집중 모드 상태를 볼게요.")
+            action, "")                    # 상태 보기는 알림 없이
 
     return Tool(
         name="focus_mode",

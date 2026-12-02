@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import threading
 import uuid
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field
@@ -92,6 +93,14 @@ class FactMemory:
     def remove(self, key: str) -> None:
         self.facts.pop(key, None)
 
+    def rename(self, old: str, new: str, value: str, now: datetime | None = None) -> None:
+        """항목 이름·값 고치기 (순서는 그대로 유지)."""
+        now = now or datetime.now()
+        item = {"value": value, "updated_at": now.isoformat()}
+        self.facts = {(new if k == old else k): (item if k == old else v) for k, v in self.facts.items()}
+        if old not in self.facts and new not in self.facts:
+            self.facts[new] = item
+
     def to_prompt(self) -> str:
         if not self.facts:
             return "[주인에 대해 아는 것] 아직 없음"
@@ -137,6 +146,17 @@ class EpisodicMemory:
     def remove(self, episode_id: str) -> None:
         self.episodes = [e for e in self.episodes if e.id != episode_id]
 
+    def get(self, episode_id: str) -> Episode | None:
+        return next((e for e in self.episodes if e.id == episode_id), None)
+
+    def update(self, episode_id: str, text: str, importance: int) -> Episode | None:
+        """주인이 직접 고친 것: 날짜는 그대로 두고 내용·중요도만 (비슷한 기억과 합치지 않음)."""
+        ep = self.get(episode_id)
+        if ep is not None:
+            ep.text = text
+            ep.importance = max(1, min(5, int(importance)))
+        return ep
+
     def search(self, query: str, k: int = 3, now: datetime | None = None) -> list[tuple[Episode, float]]:
         """질문과 관련 있는 에피소드를 점수 순으로 최대 k개 돌려준다."""
         now = now or datetime.now()
@@ -161,9 +181,15 @@ class BangbooMemory:
         self.short = ShortTermMemory(max_turns)
         self.facts = FactMemory()
         self.episodes = EpisodicMemory()
+        # 대화 스레드(기억 저장)와 화면 스레드(기억 관리 탭)가 함께 만지므로
+        self.lock = threading.RLock()
 
     def to_prompt(self, query: str, k: int = 3, now: datetime | None = None) -> str:
         """LLM 시스템 프롬프트에 넣을 기억 요약."""
+        with self.lock:
+            return self._to_prompt(query, k, now)
+
+    def _to_prompt(self, query: str, k: int, now: datetime | None) -> str:
         parts = [self.facts.to_prompt()]
         found = self.episodes.search(query, k=k, now=now)
         if found:
@@ -173,6 +199,10 @@ class BangbooMemory:
 
     # 단기 기억은 대화가 끝나면 사라지는 게 자연스러워서 저장하지 않는다
     def save(self, folder: str | Path) -> None:
+        with self.lock:
+            self._save(folder)
+
+    def _save(self, folder: str | Path) -> None:
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "facts.json").write_text(
