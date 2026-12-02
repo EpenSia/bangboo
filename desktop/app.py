@@ -28,7 +28,7 @@ from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
     SETTINGS_COMMANDS, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
-    TAB_LISTEN, TAB_SECURITY, TAB_VOICE, TAB_WEB,
+    TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
     settings_target,
@@ -67,6 +67,7 @@ from logic_core.version import __version__
 log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
+from logic_core.mcp import McpManager, SecretStore
 from logic_core.tools import Tool
 from logic_core.tts import EdgeEngine, Synthesizer, WindowsEngine, make_request, should_speak, warmup_texts
 
@@ -109,6 +110,7 @@ class BangbooApp(QObject):
 
     talk_requested = Signal(str)       # → 작업자 스레드의 TalkWorker.run
     settings_requested = Signal(str)   # 작업자 스레드(open_settings 도구) → UI 스레드 (열 탭 이름)
+    mcp_status_changed = Signal()      # MCP 연결 스레드 → UI 스레드 (설정 탭 새로고침)
 
     def __init__(self, app: QApplication):
         super().__init__()
@@ -162,6 +164,12 @@ class BangbooApp(QObject):
         self.indexer = RagIndexer(self.doc_index, lambda: self.settings.rag, exclude=[Path("data")],
                                   semantic=self.semantic)
         register_rag_tools(tools, self.doc_index, lambda: self.settings.rag, self.semantic)
+        # MCP 서버: 다른 프로그램의 도구 (연결은 켜고 조금 뒤 배경에서)
+        self.mcp = McpManager(lambda: self.settings.mcp, tools, SecretStore(),
+                              on_change=self.mcp_status_changed.emit)
+        self.mcp_status_changed.connect(self._on_mcp_status)
+        if self.settings.mcp.servers:
+            QTimer.singleShot(5_000, self.mcp.sync_in_background)
         if self.settings.rag.enabled:
             self.indexer.start()
         self.core = LogicCore(
@@ -277,7 +285,7 @@ class BangbooApp(QObject):
     def _open_settings_tool(self) -> Tool:
         """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
         tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_VOICE, TAB_LISTEN, TAB_APPEARANCE, TAB_APPS, TAB_WEB,
-                TAB_SECURITY, TAB_CLEANUP, TAB_RAG]
+                TAB_SECURITY, TAB_CLEANUP, TAB_RAG, TAB_MCP]
 
         def run(args: dict) -> str:
             tab = args.get("tab") if args.get("tab") in tabs else ""
@@ -309,11 +317,13 @@ class BangbooApp(QObject):
             self.settings_dialog = SettingsDialog(self.store, self.settings, self.appearance, self.scanner,
                                                   first_run=first_run, defender=self.defender,
                                                   index=self.doc_index, indexer_running=lambda: self.indexer.running,
-                                                  semantic=self.semantic,
+                                                  semantic=self.semantic, mcp=self.mcp,
                                                   usage=self.usage, list_voices=WindowsEngine().voices,
                                                   list_edge_voices=EdgeEngine().voices,
                                                   mic_level=lambda: self.mic.level if self.mic and self.mic.running else 0.0)
             self.settings_dialog.listen_changed.connect(self._on_listen_changed)
+            self.settings_dialog.mcp_changed.connect(self.mcp.sync_in_background)
+            self.settings_dialog.mcp_reconnect_requested.connect(self._reconnect_mcp)
             if self.settings_dialog.listen_tab is not None:
                 self.settings_dialog.listen_tab.set_status(self.listen_status)
             self.settings_dialog.tts_changed.connect(self._on_tts_changed)
@@ -397,6 +407,19 @@ class BangbooApp(QObject):
             self.voice.stop()
 
     # ── 목소리 설정 ───────────────────────────────────────
+    # ── MCP ──────────────────────────────────────────────
+    @Slot()
+    def _on_mcp_status(self) -> None:
+        if self.settings_dialog and self.settings_dialog.mcp_tab:
+            self.settings_dialog.mcp_tab.refresh()
+
+    def _reconnect_mcp(self) -> None:
+        """'다시 연결': 모두 끊고 설정대로 다시 (토큰을 바꿨을 때 등)."""
+        def run():
+            self.mcp.stop_all()
+            self.mcp.sync()
+        threading.Thread(target=run, name="bangboo-mcp-reconnect", daemon=True).start()
+
     # ── 음성 명령 ─────────────────────────────────────────
     def _wake_words(self) -> list[str]:
         return self.settings.listen.effective_wake_words(self.core.profile.name)
@@ -818,6 +841,7 @@ class BangbooApp(QObject):
         self.cleanup_timer.stop()
         self.scan_loop.stop()
         self.indexer.stop()
+        self.mcp.stop_all()               # MCP 서버 프로그램들도 같이 끔
         self.core.save()
         self.tray.hide()
         self.worker_thread.quit()

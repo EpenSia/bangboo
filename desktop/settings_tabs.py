@@ -39,6 +39,10 @@ from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
 from logic_core.listen import MODELS, clean_wake_words, wake_word_problem
+from logic_core.mcp import (
+    PERMISSIONS, McpManager, McpServerConfig, SecretStore, claude_desktop_config_path, clean_server_name,
+    import_claude_desktop,
+)
 from logic_core.rag.semantic import MODELS as SEMANTIC_MODELS, SemanticIndex
 from logic_core.tts import DEFAULT_EDGE_VOICE, EDGE_VOICES, ENGINES, LENGTHS
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
@@ -1964,3 +1968,238 @@ class ListenTab(QWidget):
 
     def set_heard(self, text: str) -> None:
         self.heard.setText(text or "—")
+
+
+# ── MCP ──────────────────────────────────────────────────
+class McpServerDialog(QDialog):
+    """MCP 서버 하나 추가·고치기. 환경 변수 값(토큰)은 자격 증명 관리자에 저장하고 화면엔 가려서 보여 준다."""
+
+    def __init__(self, parent, cfg: McpServerConfig | None, secrets: SecretStore, taken: set[str]):
+        super().__init__(parent)
+        self.setWindowTitle("MCP 서버" + (" 고치기" if cfg else " 추가"))
+        self.setMinimumWidth(560)
+        self.secrets = secrets
+        self.original = cfg
+        self.taken = taken
+        self.name = QLineEdit(cfg.name if cfg else "")
+        self.name.setPlaceholderText("영문 이름 (예: github, filesystem)")
+        self.command = QLineEdit(cfg.command if cfg else "")
+        self.command.setPlaceholderText("실행할 프로그램 (예: npx, uvx, python)")
+        self.args = QPlainTextEdit("\n".join(cfg.args) if cfg else "")
+        self.args.setPlaceholderText("인자 — 한 줄에 하나\n예)\n-y\n@modelcontextprotocol/server-filesystem\nC:\\Users\\나\\Documents")
+        self.args.setFixedHeight(110)
+        self.env = QPlainTextEdit("\n".join(f"{k}=" for k in (cfg.env_keys if cfg else [])))
+        self.env.setPlaceholderText("환경 변수 — 한 줄에 KEY=값 (예: GITHUB_TOKEN=ghp_...)")
+        self.env.setFixedHeight(80)
+        env_note = QLabel("값은 Windows 자격 증명 관리자에 저장돼요. 이미 저장된 값은 'KEY='로 보이고, 비워 두면 그대로 둬요. "
+                          "줄을 지우면 그 값도 지워요.")
+        env_note.setWordWrap(True)
+        env_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        self.permission = QComboBox()
+        for key, label in PERMISSIONS.items():
+            self.permission.addItem(label, key)
+        self.permission.setCurrentIndex(max(0, self.permission.findData(cfg.permission if cfg else "approve")))
+        self.enabled = QCheckBox("켜기")
+        self.enabled.setChecked(cfg.enabled if cfg else True)
+
+        form = QFormLayout()
+        form.addRow("이름", self.name)
+        form.addRow("명령", self.command)
+        form.addRow("인자", self.args)
+        form.addRow("환경 변수", self.env)
+        form.addRow("", env_note)
+        form.addRow("도구 쓸 때", self.permission)
+        form.addRow("", self.enabled)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._accept)
+        buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(buttons)
+        self.result_cfg: McpServerConfig | None = None
+
+    def _accept(self) -> None:
+        name = clean_server_name(self.name.text())
+        if not name:
+            QMessageBox.warning(self, "방부", "이름은 영문·숫자로 지어 주세요 (도구 이름 앞에 붙어요).")
+            return
+        if name in self.taken and (self.original is None or name != self.original.name):
+            QMessageBox.warning(self, "방부", f"'{name}' 이름이 이미 있어요.")
+            return
+        if not self.command.text().strip():
+            QMessageBox.warning(self, "방부", "실행할 명령을 적어 주세요.")
+            return
+        env: dict[str, str] = {}
+        for line in self.env.toPlainText().splitlines():
+            if "=" not in line.strip():
+                continue
+            key, value = line.split("=", 1)
+            if key.strip():
+                env[key.strip()] = value.strip()
+        old_name = self.original.name if self.original else name
+        old_keys = set(self.original.env_keys) if self.original else set()
+        try:
+            for key, value in env.items():
+                if value:
+                    self.secrets.set(name, key, value)
+                elif name != old_name and (old := self.secrets.get(old_name, key)) is not None:
+                    self.secrets.set(name, key, old)          # 이름을 바꿨으면 저장된 값도 옮김
+            for key in old_keys - set(env) | (old_keys if name != old_name else set()):
+                self.secrets.delete(old_name, key)
+        except Exception as e:   # keyring 백엔드 없음 등
+            QMessageBox.warning(self, "방부", f"토큰을 저장하지 못했어요: {e}")
+            return
+        self.result_cfg = McpServerConfig(
+            name=name, command=self.command.text().strip(),
+            args=[a.strip() for a in self.args.toPlainText().splitlines() if a.strip()],
+            env_keys=sorted(env), enabled=self.enabled.isChecked(), permission=self.permission.currentData(),
+            cwd=self.original.cwd if self.original else "",
+        )
+        self.accept()
+
+
+class McpTab(QWidget):
+    """MCP 서버 목록: 추가·고치기·지우기·다시 연결, Claude Desktop 설정 가져오기. 서버마다 상태·도구 수."""
+    mcp_changed = Signal()            # 설정이 바뀜 → 앱이 연결을 맞춤
+    reconnect_requested = Signal()
+
+    def __init__(self, settings: Settings, manager: McpManager):
+        super().__init__()
+        self.settings = settings
+        self.manager = manager
+        intro = QLabel(
+            "MCP 서버를 연결하면 그 서버의 도구(파일, GitHub, 메모 앱 등)를 방부가 쓸 수 있어요. "
+            "서버는 이 PC에서 실행되는 프로그램이라 <b>믿을 수 있는 것만</b> 추가해 주세요. "
+            "기본은 도구를 쓸 때마다 허락을 받아요.")
+        intro.setWordWrap(True)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda _i: self._edit())
+        self.detail = QLabel()
+        self.detail.setWordWrap(True)
+        self.detail.setStyleSheet("color:#5b6b6a")
+        self.list.currentRowChanged.connect(lambda _r: self._show_detail())
+
+        buttons = QHBoxLayout()
+        for text, slot in (("추가", self._add), ("고치기", self._edit), ("지우기", self._remove),
+                           ("Claude Desktop에서 가져오기", self._import), ("다시 연결", self._reconnect)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            buttons.addWidget(b)
+        buttons.addStretch()
+        layout = QVBoxLayout(self)
+        layout.addWidget(intro)
+        layout.addWidget(self.list)
+        layout.addLayout(buttons)
+        layout.addWidget(self.detail)
+        layout.addStretch()
+        self.refresh()
+
+    def showEvent(self, event) -> None:
+        self.refresh()
+        super().showEvent(event)
+
+    def refresh(self) -> None:
+        row = self.list.currentRow()
+        self.list.clear()
+        for cfg in self.settings.mcp.servers:
+            state = self.manager.summary(cfg.name) if cfg.enabled else "꺼 둠"
+            self.list.addItem(f"{cfg.name}  —  {state}")
+        if self.list.count():
+            self.list.setCurrentRow(min(max(row, 0), self.list.count() - 1))
+        self._show_detail()
+
+    def _show_detail(self) -> None:
+        cfg = self._current()
+        if cfg is None:
+            self.detail.setText("등록된 MCP 서버가 없어요. '추가'나 'Claude Desktop에서 가져오기'로 시작해 보세요.")
+            return
+        tools = self.manager.all_tools().get(cfg.name, [])
+        shown = ", ".join(t.split("__", 1)[-1] for t in tools[:12]) + (" …" if len(tools) > 12 else "")
+        self.detail.setText(
+            f"<b>명령</b>: {html.escape(cfg.command)} {html.escape(' '.join(cfg.args))}<br>"
+            f"<b>환경 변수</b>: {html.escape(', '.join(cfg.env_keys) or '없음')} · <b>권한</b>: {PERMISSIONS[cfg.permission]}<br>"
+            f"<b>도구</b>: {html.escape(shown) or '—'}")
+
+    def _current(self) -> McpServerConfig | None:
+        row = self.list.currentRow()
+        servers = self.settings.mcp.servers
+        return servers[row] if 0 <= row < len(servers) else None
+
+    def _save(self, previous: list[McpServerConfig]) -> None:
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            self.settings.mcp.servers = previous
+            QMessageBox.warning(self, "방부", str(e))
+        else:
+            self.mcp_changed.emit()
+        self.refresh()
+
+    def _add(self) -> None:
+        dlg = McpServerDialog(self, None, self.manager.secrets, {s.name for s in self.settings.mcp.servers})
+        if dlg.exec() and dlg.result_cfg:
+            previous = list(self.settings.mcp.servers)
+            self.settings.mcp.servers.append(dlg.result_cfg)
+            self._save(previous)
+
+    def _edit(self) -> None:
+        cfg = self._current()
+        if cfg is None:
+            return
+        dlg = McpServerDialog(self, cfg, self.manager.secrets, {s.name for s in self.settings.mcp.servers})
+        if dlg.exec() and dlg.result_cfg:
+            previous = list(self.settings.mcp.servers)
+            self.settings.mcp.servers[self.list.currentRow()] = dlg.result_cfg
+            self._save(previous)
+
+    def _remove(self) -> None:
+        cfg = self._current()
+        if cfg is None:
+            return
+        if QMessageBox.question(self, "방부", f"'{cfg.name}' 서버를 지울까요? 저장된 토큰도 같이 지워요.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        for key in cfg.env_keys:
+            self.manager.secrets.delete(cfg.name, key)
+        previous = list(self.settings.mcp.servers)
+        self.settings.mcp.servers = [s for s in self.settings.mcp.servers if s.name != cfg.name]
+        self._save(previous)
+
+    def _import(self) -> None:
+        path = claude_desktop_config_path()
+        if not path.exists():
+            picked, _ = QFileDialog.getOpenFileName(self, "claude_desktop_config.json 고르기", str(Path.home()),
+                                                    "JSON (*.json)")
+            if not picked:
+                return
+            path = Path(picked)
+        try:
+            found, skipped = import_claude_desktop(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "방부", f"설정 파일을 읽지 못했어요: {e}")
+            return
+        have = {s.name for s in self.settings.mcp.servers}
+        new = [(c, env) for c, env in found if c.name not in have]
+        if not new:
+            QMessageBox.information(self, "방부", "새로 가져올 서버가 없어요." + ("\n" + "\n".join(skipped) if skipped else ""))
+            return
+        names = ", ".join(c.name for c, _ in new)
+        if QMessageBox.question(self, "방부", f"{len(new)}개 서버를 가져올까요?\n{names}\n\n"
+                                "가져온 서버는 도구를 쓸 때마다 허락을 받아요. 토큰은 자격 증명 관리자로 옮겨요."
+                                + ("\n\n건너뜀:\n" + "\n".join(skipped) if skipped else "")) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            for cfg, env in new:
+                for key, value in env.items():
+                    self.manager.secrets.set(cfg.name, key, value)
+        except Exception as e:
+            QMessageBox.warning(self, "방부", f"토큰을 저장하지 못했어요: {e}")
+            return
+        previous = list(self.settings.mcp.servers)
+        self.settings.mcp.servers += [c for c, _ in new]
+        self._save(previous)
+
+    def _reconnect(self) -> None:
+        self.reconnect_requested.emit()
+        self.detail.setText("다시 연결하고 있어요… 잠시 뒤 목록이 바뀌어요.")

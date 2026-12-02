@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
@@ -45,37 +46,44 @@ class ToolResult:
 
 
 class ToolRegistry:
+    """도구 목록. MCP 서버처럼 배경 스레드가 도구를 넣고 빼는 동안 대화 스레드가 읽을 수 있어서 잠금을 건다."""
+
     def __init__(self) -> None:
         self._tools: dict[str, Tool] = {}
+        self._lock = threading.RLock()
 
     def register(self, tool: Tool | None) -> None:
         if tool is None:          # 설정이 없어 만들어지지 않은 도구는 건너뜀
             return
-        if tool.name in self._tools:
-            raise ValueError(f"이미 등록된 도구: {tool.name}")
-        self._tools[tool.name] = tool
+        with self._lock:
+            if tool.name in self._tools:
+                raise ValueError(f"이미 등록된 도구: {tool.name}")
+            self._tools[tool.name] = tool
 
     def unregister(self, name: str) -> None:
         """도구를 뺀다 (설정 창에서 앱 목록을 바꿨을 때 앱 실행 도구를 새로 만들기 위해)."""
-        self._tools.pop(name, None)
+        with self._lock:
+            self._tools.pop(name, None)
 
     def replace(self, name: str, tool: Tool | None) -> None:
         """같은 이름의 도구를 새 것으로 바꾼다. tool이 None이면 빼기만 한다."""
-        self.unregister(name)
-        self.register(tool)
+        with self._lock:
+            self.unregister(name)
+            self.register(tool)
 
     def get(self, name: str) -> Tool | None:
-        return self._tools.get(name)
+        with self._lock:
+            return self._tools.get(name)
 
     def names(self) -> list[str]:
-        return list(self._tools)
+        with self._lock:
+            return list(self._tools)
 
     def schemas(self) -> list[dict]:
         """LLM API에 넘길 도구 목록."""
-        return [
-            {"name": t.name, "description": t.description, "input_schema": t.input_schema}
-            for t in self._tools.values()
-        ]
+        with self._lock:
+            tools = list(self._tools.values())
+        return [{"name": t.name, "description": t.description, "input_schema": t.input_schema} for t in tools]
 
     def execute(
         self,
@@ -84,7 +92,7 @@ class ToolRegistry:
         approver: Callable[[str], bool],
         notifier: Callable[[str], None],
     ) -> ToolResult:
-        tool = self._tools.get(name)
+        tool = self.get(name)
         if tool is None:
             return ToolResult(f"없는 도구예요: {name}", is_error=True)
 

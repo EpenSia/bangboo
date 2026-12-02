@@ -25,6 +25,7 @@ from logic_core.logs import setup_logging
 from logic_core.usage import UsageTracker, make_usage_tool, over_budget
 from logic_core.persona import with_subject_josa
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
+from logic_core.mcp import McpManager
 from logic_core.rag.semantic import SemanticIndex
 from logic_core.rag.index import DocumentIndex
 from logic_core.speech import make_speech
@@ -88,6 +89,9 @@ def main() -> None:
     semantic = SemanticIndex()
     indexer = RagIndexer(doc_index, lambda: settings.rag, exclude=[Path("data")], semantic=semantic)
     register_rag_tools(tools, doc_index, lambda: settings.rag, semantic)
+    mcp = McpManager(lambda: settings.mcp, tools)
+    if settings.mcp.servers:
+        mcp.sync_in_background()          # MCP 서버 연결 (배경에서, 다 될 때까지 기다리지 않음)
     if settings.rag.enabled:
         indexer.start()
     tools.register(make_usage_tool(usage, lambda: settings.general.budget_usd))
@@ -153,6 +157,7 @@ def main() -> None:
             print(f"       {reply.raw}")
         print()
 
+    mcp.stop_all()
     core.save()
     farewell = make_speech("잘 자요", "sleepy", settings.character.voice_pack())
     print(f"{farewell} ({with_subject_josa(name)} 잠들었어요)".strip())

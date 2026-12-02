@@ -133,3 +133,9 @@ def test_listen_tab_intents():
     for text in ("호출어 바꿔줘", "음성 명령 설정 열어줘", "마이크 설정 열어줘", "/mic"):
         assert settings_target(text) == TAB_LISTEN, text
     assert settings_target("음성 설정 열어줘") == TAB_VOICE            # 목소리(TTS)는 그대로
+
+
+def test_mcp_tab_intents():
+    from desktop.ui_logic import TAB_MCP, settings_target
+    for text in ("/mcp", "MCP 설정 열어줘", "mcp 설정 켜줘"):
+        assert settings_target(text) == TAB_MCP, text
