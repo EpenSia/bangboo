@@ -35,6 +35,7 @@ class GeneralSettings:
     quiet_end: str = "08:00"
     daily_limit: int = 5
     check_updates: bool = True      # 하루 한 번 새 버전 확인 (GitHub Releases)
+    screen_permission: str = "approve"   # 화면 설명: approve(찍을 때마다 허락) / notify(알리고 바로)
 
     @classmethod
     def from_dict(cls, data: dict | None) -> GeneralSettings:
@@ -54,6 +55,8 @@ class GeneralSettings:
             quiet_end=hhmm(data.get("quiet_end", d.quiet_end), d.quiet_end),
             daily_limit=max(0, int(data.get("daily_limit", d.daily_limit))),
             check_updates=bool(data.get("check_updates", True)),
+            screen_permission=data.get("screen_permission") if data.get("screen_permission") in ("approve", "notify")
+            else "approve",
         )
 
     def to_dict(self) -> dict:

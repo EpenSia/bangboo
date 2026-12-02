@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
 Permission = Literal["free", "notify", "approve"]
@@ -36,13 +36,31 @@ class Tool:
     def action_text(self, args: dict) -> str:
         if self.describe_action:
             return self.describe_action(args)
-        return f"{self.name} 도구를 실행할게요. ({json.dumps(args, ensure_ascii=False)})"
+        return f"{self.name} 도구를 실행할게요. ({format_args(args)})"
+
+
+def format_args(args: dict, limit: int = 300) -> str:
+    """허락 창에 보여 줄 인자: JSON 그대로 쓰면 경로가 'E:\\\\Work'처럼 보여서, '이름: 값'으로 읽기 쉽게."""
+    parts = []
+    for key, value in (args or {}).items():
+        shown = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        parts.append(f"{key}: {shown}")
+    text = ", ".join(parts) or "(없음)"
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+@dataclass
+class ToolOutput:
+    """글과 함께 그림도 돌려주는 도구용 (예: 화면 찍기). images: [{"media_type": "image/jpeg", "data": base64}]"""
+    text: str
+    images: list[dict] = field(default_factory=list)
 
 
 @dataclass
 class ToolResult:
     content: str
     is_error: bool = False
+    images: list[dict] = field(default_factory=list)   # Claude에게 같이 보낼 그림 (기억에는 남기지 않음)
 
 
 class ToolRegistry:
@@ -109,6 +127,8 @@ class ToolRegistry:
         except Exception as e:  # 예상 못 한 오류도 방부를 멈추게 하지 않음
             return ToolResult(f"도구 실행 중 오류가 났어요 ({type(e).__name__}: {e})", is_error=True)
 
+        if isinstance(result, ToolOutput):
+            return ToolResult(result.text, images=list(result.images))
         if isinstance(result, str):
             return ToolResult(result)
         return ToolResult(json.dumps(result, ensure_ascii=False))

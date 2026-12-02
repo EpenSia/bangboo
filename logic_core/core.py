@@ -253,9 +253,15 @@ class LogicCore:
             for call in resp.tool_calls:
                 r = self.tools.execute(call.name, call.input, self.approver, self.notifier)
                 used.append({"name": call.name, "input": call.input, "ok": not r.is_error, "result": r.content})
+                content: str | list = r.content
+                if r.images:      # 화면 찍기 등: 글 + 그림을 함께 (그림은 이번 대화에서만 쓰고 기억엔 안 남김)
+                    content = [{"type": "text", "text": r.content}] + [
+                        {"type": "image", "source": {"type": "base64", "media_type": img["media_type"], "data": img["data"]}}
+                        for img in r.images
+                    ]
                 results.append({
                     "type": "tool_result", "tool_use_id": call.id,
-                    "content": r.content, "is_error": r.is_error,
+                    "content": content, "is_error": r.is_error,
                 })
             messages.append({"role": "user", "content": results})
         return resp, used   # 도달하지 않음 (마지막 라운드는 도구 금지)

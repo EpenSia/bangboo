@@ -35,6 +35,7 @@ from desktop.ui_logic import (
     voice_toggle,
 )
 from desktop.listen import MicListener
+from desktop.screen_watch import ForegroundTracker, OwnWindowHider
 from desktop.voice import VoicePlayer
 from desktop.worker import ApprovalBridge, TalkWorker
 from logic_core.abilities.apps import make_launch_tool
@@ -68,6 +69,7 @@ log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
+from logic_core.screen import ScreenSettings, make_screen_tool
 from logic_core.tools import Tool
 from logic_core.tts import EdgeEngine, Synthesizer, WindowsEngine, make_request, should_speak, warmup_texts
 
@@ -155,6 +157,7 @@ class BangbooApp(QObject):
         QTimer.singleShot(3_000, self._apply_listen)
         self.reminders = ReminderStore()                                     # 일정·알림 (data/reminders.json)
         tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm), reminders=self.reminders)
+        self.core_tools = tools                    # 나중에 도구를 바꿔 끼울 때 (화면 설명 권한 등)
         tools.register(make_usage_tool(self.usage, lambda: self.settings.general.budget_usd))
         tools.register(self._open_settings_tool())
         register_security_tools(tools, self.scanner, self.defender)
@@ -164,6 +167,10 @@ class BangbooApp(QObject):
         self.indexer = RagIndexer(self.doc_index, lambda: self.settings.rag, exclude=[Path("data")],
                                   semantic=self.semantic)
         register_rag_tools(tools, self.doc_index, lambda: self.settings.rag, self.semantic)
+        # 화면 설명: 주인이 보던 창을 기억해 두고, 찍을 때 방부 창은 잠깐 투명하게
+        self.foreground = ForegroundTracker(self)
+        self.hider = OwnWindowHider(self)
+        self._register_screen_tool()
         # MCP 서버: 다른 프로그램의 도구 (연결은 켜고 조금 뒤 배경에서)
         self.mcp = McpManager(lambda: self.settings.mcp, tools, SecretStore(),
                               on_change=self.mcp_status_changed.emit)
@@ -265,7 +272,15 @@ class BangbooApp(QObject):
                             on_usage=self.usage.record)   # 호출마다 사용량을 쌓음 (예산 알림용)
 
     @Slot()
+    def _register_screen_tool(self) -> None:
+        if sys.platform != "win32":
+            return
+        self.core_tools.replace("look_at_screen", make_screen_tool(
+            self.foreground.last_window, lambda: ScreenSettings(self.settings.general.screen_permission),
+            hide_own_windows=self.hider.run_hidden))
+
     def _on_general_changed(self) -> None:
+        self._register_screen_tool()          # 화면 보여 주기 권한이 바뀌었을 수 있음
         g = self.settings.general
         if isinstance(self.core.llm, AnthropicLLM):   # 재시작 없이 다음 대화부터 새 모델
             self.core.llm.model = g.model_chat or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
@@ -610,6 +625,7 @@ class BangbooApp(QObject):
         self._busy_since = time.monotonic()
         self._stack_dumped = False
         log.info("대화 시작")                              # 내용은 남기지 않음 (시각만)
+        self.foreground.freeze()                          # '이 화면'은 말을 건 순간 보던 창
         example = make_example(self.core.profile.voice_pack())
         self.window.show_thinking(f"{example}…?" if example else "")
         self.talk_requested.emit(text)
@@ -631,6 +647,7 @@ class BangbooApp(QObject):
     @Slot(object)
     def _on_reply(self, reply) -> None:
         self.window.set_busy(False)
+        self.foreground.release()
         log.info("대답 도착 (%.1f초, 자막 %d글자)", time.monotonic() - self._busy_since, len(reply.subtitle or ""))
         if reply.tools_used:   # 무슨 도구를 썼는지만 기록 (대화 내용은 기록하지 않음)
             log.info("도구: %s", ", ".join(f"{u['name']}({'성공' if u['ok'] else '실패'})" for u in reply.tools_used))
@@ -647,6 +664,7 @@ class BangbooApp(QObject):
     @Slot(str)
     def _on_error(self, message: str) -> None:
         self.window.set_busy(False)
+        self.foreground.release()
         log.info("대답 실패 (%.1f초)", time.monotonic() - self._busy_since)
         info = describe_error(message)   # 크레딧 부족, 키 만료, 한도 초과 등을 알아듣기 쉽게
         log.warning("대화 오류: %s (%s)", info.kind, message.split(":", 1)[0])

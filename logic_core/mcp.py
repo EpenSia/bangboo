@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from logic_core.logs import get_logger
-from logic_core.tools import Tool, ToolError
+from logic_core.tools import Tool, ToolError, format_args
 from logic_core.version import __version__
 
 log = get_logger("mcp")
@@ -53,6 +53,7 @@ class McpServerConfig:
     enabled: bool = True
     permission: str = "approve"
     cwd: str = ""
+    auto_readonly: bool = True     # 서버가 '읽기만 함'이라고 밝힌 도구는 허락 없이 (알리고 실행)
 
     @classmethod
     def from_dict(cls, d: dict) -> McpServerConfig:
@@ -65,6 +66,7 @@ class McpServerConfig:
             enabled=bool(d.get("enabled", True)),
             permission=perm if perm in PERMISSIONS else "approve",
             cwd=str(d.get("cwd") or ""),
+            auto_readonly=bool(d.get("auto_readonly", True)),
         )
 
 
@@ -503,13 +505,18 @@ class McpManager:
             return self._call(server, raw, args)
 
         def describe(args: dict) -> str:
-            shown = json.dumps(args, ensure_ascii=False)
-            return f"MCP 서버 '{server}'의 '{raw}' 도구를 쓸게요: {shown[:200]}{'…' if len(shown) > 200 else ''}"
+            return f"MCP 서버 '{server}'의 '{raw}' 도구를 쓸게요 — {format_args(args, 200)}"
 
+        # 서버가 '읽기만 함'(readOnlyHint)이라고 밝힌 도구는, 설정에 따라 허락 없이 알리고 실행
+        annotations = t.get("annotations") if isinstance(t.get("annotations"), dict) else {}
+        permission = cfg.permission
+        if cfg.auto_readonly and permission == "approve" and annotations.get("readOnlyHint") is True \
+                and annotations.get("destructiveHint") is not True:
+            permission = "notify"
         return Tool(
             name=tool_name(server, raw),
             description=f"[MCP 서버 '{server}'] {desc[:800]}",
-            input_schema=schema, func=run, permission=cfg.permission, describe_action=describe,
+            input_schema=schema, func=run, permission=permission, describe_action=describe,
         )
 
     def _call(self, server: str, tool: str, args: dict) -> str:

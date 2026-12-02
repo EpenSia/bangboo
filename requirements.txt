@@ -6,3 +6,4 @@ keyring
 edge-tts
 faster-whisper
 fastembed
+pillow

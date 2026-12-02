@@ -16,6 +16,7 @@ TOOLS = [
     {"name": "slow", "description": "오래 걸림"},
     {"name": "crash", "description": "서버가 죽음"},
     {"name": "한글 도구", "description": "이름에 한글"},
+    {"name": "peek", "description": "읽기만 함", "annotations": {"readOnlyHint": True}},
 ]
 
 
