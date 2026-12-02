@@ -126,3 +126,10 @@ def test_voice_toggle():
     assert voice_toggle("TTS 켜") is True
     assert voice_toggle("목소리 바꿔줘") is None
     assert voice_toggle("유튜브 소리 꺼줘") is None                    # 문장 맨 앞이 아니면 다른 얘기
+
+
+def test_listen_tab_intents():
+    from desktop.ui_logic import TAB_LISTEN, TAB_VOICE, settings_target
+    for text in ("호출어 바꿔줘", "음성 명령 설정 열어줘", "마이크 설정 열어줘", "/mic"):
+        assert settings_target(text) == TAB_LISTEN, text
+    assert settings_target("음성 설정 열어줘") == TAB_VOICE            # 목소리(TTS)는 그대로

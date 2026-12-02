@@ -4,3 +4,4 @@ pytest
 PySide6
 keyring
 edge-tts
+faster-whisper

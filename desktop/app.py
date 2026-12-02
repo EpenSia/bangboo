@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from datetime import date, datetime
 
@@ -33,6 +34,7 @@ from desktop.ui_logic import (
     settings_target,
     voice_toggle,
 )
+from desktop.listen import MicListener
 from desktop.voice import VoicePlayer
 from desktop.worker import ApprovalBridge, TalkWorker
 from logic_core.abilities.apps import make_launch_tool
@@ -63,6 +65,7 @@ from logic_core.version import __version__
 
 log = get_logger("app")
 from logic_core.speech import make_speech
+from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.tools import Tool
 from logic_core.tts import EdgeEngine, Synthesizer, WindowsEngine, make_request, should_speak, warmup_texts
 
@@ -78,6 +81,7 @@ APP_HELP = [
     ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
     ("/mute", "목소리(소리) 켜기·끄기 (/voice: 설정 창의 '목소리' 탭)"),
+    ("/listen", "음성 명령(\"방부야, ~해줘\") 켜기·끄기 (/mic: 설정 창의 '음성 명령' 탭)"),
     ("/notice", "먼저 말 걸기 시험 (조용한 시간과 상관없이 지금 기분으로 인사)"),
     ("/debug", "말풍선에 사용한 도구 표시 켜기·끄기"),
     ("/hide", "방부 숨기기 (트레이 아이콘으로 다시 보기)"),
@@ -134,6 +138,12 @@ class BangbooApp(QObject):
         self._warm_timer.setSingleShot(True)
         self._warm_timer.timeout.connect(self._warm_voice)
         self._warm_timer.start(20_000)                 # 켜고 조금 뒤 (첫 인사·키 확인과 겹치지 않게)
+        # ── 음성 명령: "방부야, ~해줘" (켜져 있을 때만 마이크를 씀) ──
+        self.mic: MicListener | None = None
+        self.listen_status = "꺼져 있어요"
+        self.wake = WakeController(self._wake_words, lambda: self.settings.listen.follow_up)
+        self.voice.player.playbackStateChanged.connect(self._on_voice_state)
+        QTimer.singleShot(3_000, self._apply_listen)
         self.reminders = ReminderStore()                                     # 일정·알림 (data/reminders.json)
         tools = build_tools(self.settings, writer=llm_writer(lambda: self.core.llm), reminders=self.reminders)
         tools.register(make_usage_tool(self.usage, lambda: self.settings.general.budget_usd))
@@ -290,7 +300,11 @@ class BangbooApp(QObject):
                                                   first_run=first_run, defender=self.defender,
                                                   index=self.doc_index, indexer_running=lambda: self.indexer.running,
                                                   usage=self.usage, list_voices=WindowsEngine().voices,
-                                                  list_edge_voices=EdgeEngine().voices)
+                                                  list_edge_voices=EdgeEngine().voices,
+                                                  mic_level=lambda: self.mic.level if self.mic and self.mic.running else 0.0)
+            self.settings_dialog.listen_changed.connect(self._on_listen_changed)
+            if self.settings_dialog.listen_tab is not None:
+                self.settings_dialog.listen_tab.set_status(self.listen_status)
             self.settings_dialog.tts_changed.connect(self._on_tts_changed)
             self.settings_dialog.voice_preview_requested.connect(self._preview_voice)
             self.settings_dialog.voice_cache_clear_requested.connect(self._clear_voice_cache)
@@ -372,6 +386,105 @@ class BangbooApp(QObject):
             self.voice.stop()
 
     # ── 목소리 설정 ───────────────────────────────────────
+    # ── 음성 명령 ─────────────────────────────────────────
+    def _wake_words(self) -> list[str]:
+        return self.settings.listen.effective_wake_words(self.core.profile.name)
+
+    def _apply_listen(self) -> None:
+        """설정에 맞춰 마이크를 켜고 끈다. 모델이 바뀌었으면 새로 준비."""
+        li = self.settings.listen
+        if self.mic is not None and (not li.enabled or self.mic.transcriber.model_name != li.model):
+            self.mic.stop()
+            if self.mic.transcriber.model_name != li.model:
+                self.mic.deleteLater()
+                self.mic = None
+        if not li.enabled:
+            self.wake.cancel()
+            self._on_listen_status("꺼져 있어요")
+            return
+        if self.mic is None:
+            self.mic = MicListener(
+                WhisperTranscriber(li.model),
+                hint=lambda: prompt_hint(self._wake_words()),
+                gate=lambda: not (self.settings.listen.pause_fullscreen and is_fullscreen_app_active()),
+                sensitivity=li.sensitivity, parent=self,
+            )
+            self.mic.heard.connect(self._on_heard)
+            self.mic.status.connect(self._on_listen_status)
+            self.mic.failed.connect(self._on_listen_failed)
+            self.mic.activity.connect(self._on_listen_activity)
+        self.mic.set_sensitivity(li.sensitivity)
+        self.mic.start()
+
+    @Slot(str)
+    def _on_listen_status(self, text: str) -> None:
+        self.listen_status = text
+        if self.settings_dialog and self.settings_dialog.listen_tab:
+            self.settings_dialog.listen_tab.set_status(text)
+
+    @Slot(str)
+    def _on_listen_activity(self, text: str) -> None:
+        if self.settings_dialog and self.settings_dialog.listen_tab:
+            self.settings_dialog.listen_tab.set_heard(text)
+
+    @Slot(str)
+    def _on_listen_failed(self, message: str) -> None:
+        log.warning("음성 명령 멈춤: %s", message)
+        self._on_listen_status(f"⚠ {message}")
+        self.window.show_notice(f"🎤 {message}")
+
+    @Slot(object)
+    def _on_voice_state(self, state) -> None:
+        """방부가 말하는 동안엔 듣지 않음 (자기 목소리를 명령으로 착각하지 않게)."""
+        if self.mic is None:
+            return
+        from PySide6.QtMultimedia import QMediaPlayer
+        if state == QMediaPlayer.PlaybackState.PlayingState:
+            self.mic.mute_for(15)
+        else:
+            self.mic.muted_until = time.monotonic() + 0.4
+
+    @Slot(str)
+    def _on_heard(self, text: str) -> None:
+        heard = self.wake.handle(text, time.monotonic())
+        if self.settings_dialog and self.settings_dialog.listen_tab:
+            tag = {"wake": "→ 불렀어요!", "command": "→ 명령으로 알아들음"}.get(heard.kind if heard else "", "→ 이름으로 시작하지 않아서 무시")
+            self.settings_dialog.listen_tab.set_heard(f"\"{text}\"  {tag}")
+        if heard is None:
+            return
+        log.info("음성 명령: %s", "부름" if heard.kind == "wake" else "명령")   # 내용은 남기지 않음
+        self.window.show()
+        self.window.raise_()
+        if heard.kind == "wake":
+            self._say("네, 말씀하세요!", "happy")
+            return
+        if self.window.busy:
+            self.window.show_notice("아직 앞의 말을 생각하고 있어요. 조금 뒤에 다시 불러 주세요.")
+            return
+        self.window.show_notice(f"🎤 \"{heard.text}\"")
+        self._on_message(heard.text)
+
+    def _toggle_listen(self) -> None:
+        li = self.settings.listen
+        li.enabled = not li.enabled
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            li.enabled = not li.enabled
+            self.window.show_notice(str(e))
+            return
+        self._on_listen_changed()
+        if self.settings_dialog and self.settings_dialog.listen_tab:
+            self.settings_dialog.listen_tab._fill()
+        name = self._wake_words()[0]
+        self._say(f"이제 '{name}야'라고 부르면 들을게요!" if li.enabled else "음성 명령을 껐어요. 마이크를 쓰지 않아요.", "happy")
+
+    @Slot()
+    def _on_listen_changed(self) -> None:
+        self._apply_listen()
+        self.tray.setContextMenu(self.window.build_menu(self._menu_actions()))
+        log.info("음성 명령 설정 변경: %s, %s", "켜짐" if self.settings.listen.enabled else "꺼짐", self.settings.listen.model)
+
     def _warm_voice(self) -> None:
         """'짧게' 모드에서 나올 말소리(20~30개)를 배경에서 미리 만들어 둔다 → 처음부터 바로 들림.
         설정이 또 바뀌면 이전 미리 만들기는 멈춘다."""
@@ -512,6 +625,9 @@ class BangbooApp(QObject):
         if cmd == "/mute":
             self._toggle_voice()
             return
+        if cmd == "/listen":
+            self._toggle_listen()
+            return
         if cmd == "/debug":
             self.debug = not self.debug
             self.window.show_notice(f"디버그 {'켜짐: 말풍선에 사용한 도구를 같이 보여 줄게요.' if self.debug else '꺼짐'}")
@@ -550,6 +666,7 @@ class BangbooApp(QObject):
             ("설정", lambda: self.open_settings()),
             ("방해 금지 끄기" if dnd else "방해 금지 켜기", self._toggle_dnd),
             ("목소리 끄기" if self.settings.tts.enabled else "목소리 켜기", self._toggle_voice),
+            ("음성 명령 끄기" if self.settings.listen.enabled else "음성 명령 켜기", self._toggle_listen),
             ("-", None),
             ("종료", self.quit),
         ]
@@ -662,6 +779,8 @@ class BangbooApp(QObject):
         self.notice_timer.stop()
         self.reminder_timer.stop()
         self.voice.stop()
+        if self.mic is not None:
+            self.mic.stop()
         self.cleanup_timer.stop()
         self.scan_loop.stop()
         self.indexer.stop()

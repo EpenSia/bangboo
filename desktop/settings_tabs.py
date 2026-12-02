@@ -38,6 +38,7 @@ from logic_core.persona import MAX_DESCRIPTION_LEN, MAX_NAME_LEN, PRESETS, Chara
 from logic_core.settings import Settings
 from logic_core.speech import MAX_SYLLABLE_LEN, VOICE_PACKS, custom_voice, make_speech
 from logic_core.tools import ToolError
+from logic_core.listen import MODELS, clean_wake_words, wake_word_problem
 from logic_core.tts import DEFAULT_EDGE_VOICE, EDGE_VOICES, ENGINES, LENGTHS
 from logic_core.usage import DEFAULT_MODEL, MODEL_CHOICES, UsageTracker
 from logic_core.version import __version__
@@ -1726,3 +1727,142 @@ class VoiceTab(QWidget):
 
     def show_result(self, ok: bool, message: str) -> None:
         self.status.setText("" if ok else f"⚠ {message}")
+
+
+# ── 음성 명령 ────────────────────────────────────────────
+class ListenTab(QWidget):
+    """'방부야, ~해줘' — 호출어, 인식 모델, 민감도. 상태·방금 들은 말·마이크 소리 크기를 보여 줌."""
+    listen_changed = Signal()
+
+    def __init__(self, settings: Settings, mic_level: Callable[[], float] = lambda: 0.0):
+        super().__init__()
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QProgressBar, QSlider
+        self.settings = settings
+        self.mic_level = mic_level
+
+        self.enabled = QCheckBox("이름을 부르면 듣기 (\"방부야, 날씨 알려줘\")")
+        note = QLabel("마이크 소리는 PC 안에서만 글자로 바꾸고 바로 버려요. 녹음 파일을 남기거나 밖으로 보내지 않아요. "
+                      "이름으로 시작하는 말에만 반응해요.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        self.wake = QLineEdit()
+        self.wake.setToolTip("쉼표로 여러 개 (최대 5개). 두 글자 이상. 예: 방부, 집사")
+        self.model = QComboBox()
+        for key, label in MODELS.items():
+            self.model.addItem(f"{key} — {label}", key)
+        model_note = QLabel("처음 켤 때 모델을 한 번 내려받아요 (인터넷 필요, data\\whisper_models에 저장).")
+        model_note.setWordWrap(True)
+        model_note.setStyleSheet("color:#7a8a89; font-size:11px")
+
+        self.sensitivity = QSlider(Qt.Orientation.Horizontal)
+        self.sensitivity.setRange(0, 100)
+        self.sensitivity.setSingleStep(5)
+        sens_note = QLabel("왼쪽: 시끄러운 곳(큰 소리만) · 오른쪽: 조용한 곳(작은 목소리도)")
+        sens_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        self.follow_up = QSpinBox()
+        self.follow_up.setRange(3, 30)
+        self.follow_up.setSuffix(" 초 동안 이름 없이 다음 말 듣기")
+        self.pause_fullscreen = QCheckBox("게임·영상 같은 전체 화면일 때는 듣지 않기 (CPU 아끼기)")
+
+        self.meter = QProgressBar()
+        self.meter.setRange(0, 100)
+        self.meter.setTextVisible(False)
+        self.meter.setFixedHeight(8)
+        self.status = QLabel("꺼져 있어요")
+        self.status.setWordWrap(True)
+        self.heard = QLabel("—")
+        self.heard.setWordWrap(True)
+        self.heard.setStyleSheet("color:#2F5E5A")
+
+        form = QFormLayout()
+        form.addRow("", self.enabled)
+        form.addRow("", note)
+        form.addRow("호출어", self.wake)
+        form.addRow("인식 모델", self.model)
+        form.addRow("", model_note)
+        form.addRow("민감도", self.sensitivity)
+        form.addRow("", sens_note)
+        form.addRow("이름만 불렀을 때", self.follow_up)
+        form.addRow("", self.pause_fullscreen)
+        form.addRow("마이크", self.meter)
+        meter_note = QLabel("말할 때 막대가 절반을 넘어야 말소리로 알아들어요. 안 넘으면 민감도를 오른쪽으로 올리거나 "
+                            "Windows 소리 설정에서 마이크 입력 크기를 키워 주세요.")
+        meter_note.setWordWrap(True)
+        meter_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        form.addRow("", meter_note)
+        form.addRow("상태", self.status)
+        form.addRow("방금 들은 말", self.heard)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addStretch()
+
+        self._fill()
+        self.enabled.toggled.connect(self._save)
+        self.wake.editingFinished.connect(self._save)
+        self.model.activated.connect(self._save)
+        self.sensitivity.sliderReleased.connect(self._save)
+        self.sensitivity.valueChanged.connect(lambda _v: None if self.sensitivity.isSliderDown() else self._save())
+        self.follow_up.editingFinished.connect(self._save)
+        self.pause_fullscreen.toggled.connect(self._save)
+
+        self._meter_timer = QTimer(self)
+        self._meter_timer.timeout.connect(lambda: self.meter.setValue(int(self.mic_level() * 100)))
+
+    def showEvent(self, event) -> None:
+        self.wake.setPlaceholderText(f"비우면 캐릭터 이름 ('{self.settings.character.name}')")
+        self._meter_timer.start(100)
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        self._meter_timer.stop()
+        super().hideEvent(event)
+
+    def _fill(self) -> None:
+        li = self.settings.listen
+        for w in (self.enabled, self.pause_fullscreen):
+            w.blockSignals(True)
+        self.enabled.setChecked(li.enabled)
+        self.pause_fullscreen.setChecked(li.pause_fullscreen)
+        for w in (self.enabled, self.pause_fullscreen):
+            w.blockSignals(False)
+        self.wake.setText(", ".join(li.wake_words))
+        self.model.setCurrentIndex(max(0, self.model.findData(li.model)))
+        self.sensitivity.blockSignals(True)
+        self.sensitivity.setValue(li.sensitivity)
+        self.sensitivity.blockSignals(False)
+        self.follow_up.setValue(li.follow_up)
+
+    def _save(self, *_args) -> None:
+        li = self.settings.listen
+        previous = li.to_dict()
+        raw = [w for w in self.wake.text().split(",") if w.strip()]
+        bad = [w.strip() for w in raw if wake_word_problem(w)]
+        if bad:
+            QMessageBox.warning(self, "방부", f"'{bad[0]}': {wake_word_problem(bad[0])}")
+        li.wake_words = clean_wake_words(raw)
+        li.enabled = self.enabled.isChecked()
+        li.model = self.model.currentData() or "small"
+        li.sensitivity = self.sensitivity.value()
+        li.follow_up = self.follow_up.value()
+        li.pause_fullscreen = self.pause_fullscreen.isChecked()
+        self.wake.setText(", ".join(li.wake_words))
+        if li.to_dict() == previous:
+            return
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            for key, value in previous.items():
+                setattr(li, key, value)
+            QMessageBox.warning(self, "방부", str(e))
+            self._fill()
+            return
+        self.listen_changed.emit()
+
+    def set_status(self, text: str) -> None:
+        self.status.setText(text)
+
+    def set_heard(self, text: str) -> None:
+        self.heard.setText(text or "—")

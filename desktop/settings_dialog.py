@@ -1,6 +1,6 @@
 """방부 설정 창 (탭 구조).
 
-탭: API 키 / 캐릭터(이름·성격·말소리) / 목소리(말소리를 실제 소리로) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더) / 일반(자동 실행·모델·예산·알림 규칙, 맨 앞)
+탭: API 키 / 캐릭터(이름·성격·말소리) / 목소리(말소리를 실제 소리로) / 음성 명령(호출어) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더) / 일반(자동 실행·모델·예산·알림 규칙, 맨 앞)
 """
 
 from __future__ import annotations
@@ -16,10 +16,10 @@ from PySide6.QtWidgets import (
 
 from desktop.appearance import AppearanceStore
 from desktop.settings_tabs import (
-    AppearanceTab, AppsTab, CharacterTab, CleanupTab, DocumentsTab, GeneralTab, SecurityTab, VoiceTab, WebTab,
+    AppearanceTab, AppsTab, CharacterTab, CleanupTab, DocumentsTab, GeneralTab, ListenTab, SecurityTab, VoiceTab, WebTab,
 )
 from desktop.ui_logic import (
-    TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG, TAB_SECURITY, TAB_VOICE,
+    TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG, TAB_SECURITY, TAB_VOICE, TAB_LISTEN,
     TAB_WEB,
 )
 from logic_core.keystore import KeyStore, KeyStoreError, validate_api_key
@@ -168,10 +168,12 @@ class SettingsDialog(QDialog):
     tts_changed = Signal()
     voice_preview_requested = Signal()
     voice_cache_clear_requested = Signal()
+    listen_changed = Signal()
 
     def __init__(self, store: KeyStore, settings: Settings, appearance: AppearanceStore,
                  scanner: SecurityScanner, parent=None, first_run: bool = False, defender=None,
-                 index=None, indexer_running=lambda: False, usage=None, list_voices=None, list_edge_voices=None):
+                 index=None, indexer_running=lambda: False, usage=None, list_voices=None, list_edge_voices=None,
+                 mic_level=None):
         super().__init__(parent)
         self.setWindowTitle("방부 설정")
         self.setMinimumWidth(560)
@@ -195,6 +197,11 @@ class SettingsDialog(QDialog):
             self.voice_tab.preview_requested.connect(self.voice_preview_requested)
             self.voice_tab.cache_clear_requested.connect(self.voice_cache_clear_requested)
             self.tabs.addTab(self.voice_tab, TAB_VOICE)
+        self.listen_tab = None
+        if mic_level is not None:
+            self.listen_tab = ListenTab(settings, mic_level)
+            self.listen_tab.listen_changed.connect(self.listen_changed)
+            self.tabs.addTab(self.listen_tab, TAB_LISTEN)
         self.appearance_tab = AppearanceTab(appearance)
         self.appearance_tab.appearance_changed.connect(self.appearance_changed)
         self.tabs.addTab(self.appearance_tab, TAB_APPEARANCE)

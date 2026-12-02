@@ -123,9 +123,10 @@ TAB_CLEANUP = "청소"
 TAB_RAG = "문서 검색"
 TAB_GENERAL = "일반"
 TAB_VOICE = "목소리"
+TAB_LISTEN = "음성 명령"
 
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
-TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE}   # 특정 탭을 바로 여는 명령
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN}   # 특정 탭을 바로 여는 명령
 
 _SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
 _SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
@@ -139,6 +140,8 @@ _SETTINGS_PATTERN = re.compile(
 # 특정 탭을 바로 여는 말: "말투 고양이로 바꿔줘", "외형 바꾸고 싶어", "API 키 변경할래"
 _CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여|줄여|줄이|키워|키우|높여|낮춰)"
 _TAB_NOUNS = [
+    # 음성 명령 탭: "호출어 바꿔줘", "음성 명령 설정 열어줘", "마이크 설정 열어줘"
+    (TAB_LISTEN, r"(?:호출어|부르는\s*이름|음성\s*(?:명령|인식)|마이크|음성\s*호출)"),
     # 목소리(TTS) 탭: "음성 설정 열어줘", "소리 크기 바꿔줘", "목소리 크기 줄여줘" ('목소리 바꿔줘'는 말소리라 캐릭터 탭)
     (TAB_VOICE, r"(?:음성|tts|볼륨|소리\s*크기|목소리\s*(?:크기|볼륨|높이|빠르기|설정))"),
     (TAB_APPEARANCE, r"(?:외형|겉모습|스킨|캐릭터\s*(?:그림|이미지|모습))"),
