@@ -126,6 +126,7 @@ TAB_VOICE = "목소리"
 TAB_LISTEN = "음성 명령"
 TAB_MCP = "MCP"
 TAB_MEMORY = "기억"
+TAB_HOTKEY = "단축키"
 
 # 메뉴 '빠른 부탁': (메뉴 이름, 방부에게 보낼 말) — 입력창에 친 것과 똑같이 처리됨
 QUICK_ACTIONS = [
@@ -134,9 +135,17 @@ QUICK_ACTIONS = [
     ("복사한 글 다듬기", "복사해 둔 글을 뜻은 그대로 두고 자연스럽게 다듬어서 클립보드에 넣어줘. 무엇을 고쳤는지 짧게 알려줘."),
     ("지금 보는 페이지 요약", "지금 보던 웹 페이지를 핵심만 요약해줘."),
 ]
+# 전역 단축키 동작 → 방부에게 보낼 말 (나머지 동작은 app이 바로 처리)
+HOTKEY_MESSAGES = {
+    "summarize": QUICK_ACTIONS[0][1],
+    "translate": QUICK_ACTIONS[1][1],
+    "polish": QUICK_ACTIONS[2][1],
+    "page": QUICK_ACTIONS[3][1],
+    "screen": "이 화면 뭐야? 보던 창을 보고 무엇인지 짧게 설명해줘.",
+}
 
 SETTINGS_COMMANDS = {"/option", "/options", "/setting", "/settings", "/설정", "/옵션"}
-TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN, "/mcp": TAB_MCP, "/memory": TAB_MEMORY, "/기억": TAB_MEMORY}   # 특정 탭을 바로 여는 명령
+TAB_COMMANDS = {"/apps": TAB_APPS, "/앱": TAB_APPS, "/web": TAB_WEB, "/sites": TAB_WEB, "/security": TAB_SECURITY, "/clean": TAB_CLEANUP, "/docs": TAB_RAG, "/general": TAB_GENERAL, "/voice": TAB_VOICE, "/tts": TAB_VOICE, "/mic": TAB_LISTEN, "/mcp": TAB_MCP, "/memory": TAB_MEMORY, "/기억": TAB_MEMORY, "/hotkey": TAB_HOTKEY, "/hotkeys": TAB_HOTKEY, "/keys": TAB_HOTKEY, "/단축키": TAB_HOTKEY}   # 특정 탭을 바로 여는 명령
 
 _SETTINGS_NOUN = r"(?:환경\s*설정|설정|옵션|세팅|option|options|setting|settings)"
 _SETTINGS_PLACE = r"(?:\s*(?:창|화면|메뉴|탭|페이지))?"
@@ -150,6 +159,7 @@ _SETTINGS_PATTERN = re.compile(
 # 특정 탭을 바로 여는 말: "말투 고양이로 바꿔줘", "외형 바꾸고 싶어", "API 키 변경할래"
 _CHANGE_VERB = r"(?:바꾸|바꿔|바꿀|변경|설정|고치|고쳐|등록|열|켜|띄|보여|줄여|줄이|키워|키우|높여|낮춰)"
 _TAB_NOUNS = [
+    (TAB_HOTKEY, r"(?:단축\s*키|핫\s*키|hot\s*key|전역\s*키)"),
     (TAB_MEMORY, r"(?:기억\s*(?:목록|관리|탭|설정)|기억\s*창)"),
     (TAB_MCP, r"(?:mcp|엠씨피|도구\s*서버)"),
     # 음성 명령 탭: "호출어 바꿔줘", "음성 명령 설정 열어줘", "마이크 설정 열어줘"
@@ -214,6 +224,17 @@ def voice_toggle(text: str) -> bool | None:
     if not m:
         return None
     return m.group(1) in ("켜", "켤")
+
+
+QUIT_COMMANDS = {"/quit", "/exit", "/종료"}
+_QUIT = re.compile(r"^(?:방부\S*\s*)?(?:이제\s*)?(?:그만\s*)?(?:종료|프로그램\s*종료)\s*(?:해|하자|할게|할래|해\s*줘|해\s*주세요|해\s*줄래|시켜\s*줘?|해도\s*돼)?\s*요?\s*[.!?~]*$"
+                   r"|^방부\S*\s*(?:이제\s*)?(?:그만\s*)?(?:좀\s*)?(?:꺼|끄)\S*(?:\s+(?:돼|도\s*돼|줘|줘요|주세요|줄래))?\s*[.!?~]*$")
+
+
+def wants_quit(text: str) -> bool:
+    """'/quit', '종료해줘', '방부 꺼줘' → 인사하고 종료 ('목소리 꺼줘', '모니터 꺼줘'는 아님)."""
+    t = text.strip()
+    return bool(t) and (t.split()[0].lower() in QUIT_COMMANDS or bool(_QUIT.match(t)))
 
 
 CHAT_LOG_COMMANDS = {"/log", "/로그", "/대화", "/history"}

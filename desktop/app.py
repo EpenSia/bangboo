@@ -27,7 +27,7 @@ from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
-    QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_MEMORY, wants_chat_log, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
+    wants_quit, HOTKEY_MESSAGES, QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_HOTKEY, TAB_MEMORY, wants_chat_log, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
     TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
@@ -36,6 +36,7 @@ from desktop.ui_logic import (
 )
 from desktop.listen import MicListener
 from desktop.chatlog_window import ChatLogWindow
+from desktop.hotkeys import HotkeyController
 from desktop.clipboard_bridge import ClipboardBridge, GuiCaller
 from desktop.screen_watch import ForegroundTracker, OwnWindowHider
 from desktop.voice import VoicePlayer
@@ -54,6 +55,7 @@ from logic_core.settings import Settings
 from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
 from logic_core.abilities.weather import get_weather
 from logic_core.proactive import (
+    farewell_text,
     BreakReminderTrigger, DailyBriefingTrigger, LonelyTrigger, LowEnergyTrigger, WeatherLine, greeting_text,
 )
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
@@ -73,6 +75,8 @@ from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
 from logic_core.browser import make_current_page_tool
 from logic_core.chatlog import ChatLog
+from logic_core.imports import preload
+from logic_core.anniversary import AnniversaryTrigger
 from logic_core.memory_admin import MemoryEditor, make_forget_tool, make_search_memory_tool
 from logic_core.focus import FocusTimer, make_focus_tool, minutes_text, parse_focus_command, start_text
 from logic_core.clipboard import make_clipboard_tools
@@ -131,6 +135,7 @@ class BangbooApp(QObject):
         self.app = app
         self.debug = False
         self._dialogs = []   # 열려 있는 결과 창 (참조를 잡아 두지 않으면 바로 사라짐)
+        self._quitting = False               # 작별 인사 중 (그동안 들어온 말은 받지 않음)
         self.chatlog = ChatLog()             # 대화 기록: 켜 있는 동안만 메모리에 (끄면 사라짐, 파일에 안 씀)
         self.chatlog_window: ChatLogWindow | None = None
         self.window = CharacterWindow()
@@ -246,6 +251,7 @@ class BangbooApp(QObject):
         self.notices = NoticeManager([
             KeyExpiryTrigger(self.store.info),
             self.daily,                                            # 하루 첫 인사 + 날씨
+            AnniversaryTrigger(self._facts, self._episodes),       # 기억 속 날짜 있는 일 (생일·모임·여행…)
             LonelyTrigger(self._current_state),                    # 오래 말을 안 걸면 (삐지면 삐진 말투로)
             LowEnergyTrigger(self._current_state),                 # 배터리 부족
             BreakReminderTrigger(self._current_state, idle_seconds),   # 2시간 넘게 쉬지 않으면
@@ -281,6 +287,11 @@ class BangbooApp(QObject):
         self.cleanup_timer.timeout.connect(self._maybe_cleanup)
         self.cleanup_timer.start(60 * 60_000)
         QTimer.singleShot(5 * 60_000, self._maybe_cleanup)   # 켜고 5분 뒤 한 번
+
+        # ── 전역 단축키 (설정에서 켰을 때만) ──
+        self.hotkeys = HotkeyController(self)
+        self.hotkeys.triggered.connect(self._on_hotkey)
+        QTimer.singleShot(2_000, self._apply_hotkeys)
 
         # ── 첫 인사 ──
         self.window.set_emotion(self.core.state.emotion())
@@ -343,7 +354,7 @@ class BangbooApp(QObject):
     def _open_settings_tool(self) -> Tool:
         """'키 바꾸고 싶어'처럼 미리 정한 표현에 없는 말은 LLM이 이 도구로 설정 창을 연다."""
         tabs = [TAB_GENERAL, TAB_API, TAB_CHARACTER, TAB_VOICE, TAB_LISTEN, TAB_APPEARANCE, TAB_APPS, TAB_WEB,
-                TAB_SECURITY, TAB_CLEANUP, TAB_RAG, TAB_MCP, TAB_MEMORY]
+                TAB_SECURITY, TAB_CLEANUP, TAB_RAG, TAB_MCP, TAB_MEMORY, TAB_HOTKEY]
 
         def run(args: dict) -> str:
             tab = args.get("tab") if args.get("tab") in tabs else ""
@@ -359,7 +370,7 @@ class BangbooApp(QObject):
                 "보안 감시를 켜거나 감시 폴더·격리 파일을 관리하고 싶어 하거나(보안 탭), "
                 "자동 청소를 설정하고 싶어 하거나(청소 탭), 문서 검색 폴더를 등록하고 싶어 하거나(문서 검색 탭), "
                 "모델·예산·알림 규칙·자동 실행을 바꾸고 싶어 하거나(일반 탭), "
-                "방부가 기억하는 것을 보거나 고치고 싶어 할 때(기억 탭) 쓴다."
+                "방부가 기억하는 것을 보거나 고치고 싶어 하거나(기억 탭), 전역 단축키를 켜거나 바꾸고 싶어 할 때(단축키 탭) 쓴다."
             ),
             input_schema={
                 "type": "object",
@@ -381,6 +392,8 @@ class BangbooApp(QObject):
                                                   list_edge_voices=EdgeEngine().voices,
                                                   mic_level=lambda: self.mic.level if self.mic and self.mic.running else 0.0)
             self.settings_dialog.listen_changed.connect(self._on_listen_changed)
+            self.settings_dialog.hotkeys_changed.connect(self._apply_hotkeys)
+            self.settings_dialog.hotkeys_editing.connect(self._on_hotkeys_editing)
             self.settings_dialog.mcp_changed.connect(self.mcp.sync_in_background)
             self.settings_dialog.mcp_reconnect_requested.connect(self._reconnect_mcp)
             if self.settings_dialog.listen_tab is not None:
@@ -401,6 +414,7 @@ class BangbooApp(QObject):
             self.settings_dialog.security_changed.connect(self._on_security_changed)
             self.settings_dialog.security_scan_requested.connect(self.scan_loop.scan_now)
         self.settings_dialog.open_tab(tab if isinstance(tab, str) else None)   # 메뉴에서 오면 bool이 들어옴
+        self._show_hotkey_status()
 
     @Slot(object)
     def _on_profile_changed(self, profile: CharacterProfile) -> None:
@@ -644,7 +658,12 @@ class BangbooApp(QObject):
     # ── 대화 ──────────────────────────────────────────────
     @Slot(str)
     def _on_message(self, text: str) -> None:
+        if self._quitting:
+            return
         self.chatlog.add("user", text)
+        if wants_quit(text):                            # "/quit", "종료해줘", "방부 꺼줘" → 인사하고 종료
+            self.quit()
+            return
         if wants_chat_log(text):                        # "/log", "대화 기록 보여줘"
             self.open_chat_log()
             return
@@ -810,6 +829,51 @@ class BangbooApp(QObject):
             ("-", None),
             ("종료", self.quit),
         ]
+
+    # ── 전역 단축키 ───────────────────────────────────────
+    @Slot()
+    def _apply_hotkeys(self) -> None:
+        self.hotkeys.apply(self.settings.hotkeys)
+        self._show_hotkey_status()
+        h = self.settings.hotkeys
+        log.info("전역 단축키: %s (%d개 등록, %d개 문제)", "켜짐" if h.enabled else "꺼짐",
+                 len(self.hotkeys.thread.registered), len(self.hotkeys.problems) + len(self.hotkeys.thread.failed))
+
+    @Slot(bool)
+    def _on_hotkeys_editing(self, editing: bool) -> None:
+        self.hotkeys.suspend(editing)
+        self._show_hotkey_status()
+        if not editing and self.settings.hotkeys.enabled:
+            failed = len(self.hotkeys.thread.failed) + len(self.hotkeys.problems)
+            done = len(self.hotkeys.thread.registered)
+            if failed:
+                self._notice(f"단축키 {done}개를 켰어요. {failed}개는 다른 프로그램이 쓰거나 쓸 수 없는 키라 못 켰어요 ('단축키' 탭에서 확인).")
+
+    def _show_hotkey_status(self) -> None:
+        tab = getattr(self.settings_dialog, "hotkey_tab", None) if self.settings_dialog else None
+        if tab is not None:
+            tab.set_status(self.hotkeys.status())
+
+    @Slot(str, str)
+    def _on_hotkey(self, action: str, copied: str) -> None:
+        log.info("단축키: %s%s", action, f" (복사: {copied})" if copied else "")
+        if action == "talk":
+            self.window.show()
+            self.window.raise_()
+            self.window.activateWindow()
+            self.window.open_input()
+        elif action == "toggle":
+            self._toggle_window()
+        elif action == "log":
+            self.open_chat_log()
+        elif action == "focus":
+            self._focus_command("/focus stop" if self.focus.active else "/focus 25")
+        elif action in HOTKEY_MESSAGES:
+            if copied == "skipped":
+                self._notice("터미널에서는 Ctrl+C가 '멈추기'라서 자동 복사를 하지 않았어요. 복사해 둔 글로 할게요.")
+            elif copied == "busy":
+                self._notice("단축키를 떼고 나서 복사하려 했는데 계속 눌려 있었어요. 복사해 둔 글로 할게요.")
+            self._quick(HOTKEY_MESSAGES[action])
 
     @Slot(str)
     def _notice(self, text: str) -> None:
@@ -1033,7 +1097,55 @@ class BangbooApp(QObject):
         self.window.raise_()
         self._say("저 여기 있어요! 방부는 하나만 있으면 돼요~", "happy")
 
-    def quit(self) -> None:
+    def _facts(self) -> dict[str, str]:
+        mem = self.core.memory
+        with mem.lock:
+            return {k: str(v.get("value", "")) for k, v in mem.facts.facts.items()}
+
+    def _episodes(self) -> list[tuple[str, str, datetime]]:
+        mem = self.core.memory
+        with mem.lock:
+            return [(e.id, e.text, e.created_at) for e in mem.episodes.episodes]
+
+    GOODBYE_MS = 3_200
+
+    def quit(self, *_args) -> None:
+        """작별 인사를 하고 잠시 뒤 종료. 인사 중에 한 번 더 종료하면 바로 끔."""
+        if self._quitting:
+            self._shutdown()
+            return
+        self._quitting = True
+        log.info("작별 인사")
+        for timer in (self.notice_timer, self.reminder_timer, self.focus_timer):
+            timer.stop()                      # 인사하는 동안 다른 알림이 끼어들지 않게
+        self.core.state.tick()
+        text, emotion = farewell_text(self.core.state, datetime.now())
+        try:
+            self.window.input.hide()
+            self.window.show()
+            self.window.raise_()
+            self._say(text, emotion)
+        except Exception:
+            log.exception("작별 인사 표시 실패")
+        self._goodbye_deadline = time.monotonic() + 8.0
+        QTimer.singleShot(self.GOODBYE_MS, self._finish_goodbye)
+
+    def _finish_goodbye(self) -> None:
+        """작별 인사 목소리가 아직 나오는 중이면 끝날 때까지 조금 더 기다림 (최대 8초)."""
+        try:
+            from PySide6.QtMultimedia import QMediaPlayer
+            playing = self.voice.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        except Exception:
+            playing = False
+        if playing and time.monotonic() < self._goodbye_deadline:
+            QTimer.singleShot(300, self._finish_goodbye)
+            return
+        self._shutdown()
+
+    def _shutdown(self) -> None:
+        if getattr(self, "_shut", False):
+            return
+        self._shut = True
         log.info("방부 종료")
         if self.chatlog_window is not None:
             self.chatlog_window.close()
@@ -1041,6 +1153,7 @@ class BangbooApp(QObject):
         self.notice_timer.stop()
         self.reminder_timer.stop()
         self.focus_timer.stop()
+        self.hotkeys.stop()
         self.voice.stop()
         if self.mic is not None:
             self.mic.stop()
@@ -1072,6 +1185,10 @@ def main() -> None:
     if not QSystemTrayIcon.isSystemTrayAvailable():
         QMessageBox.critical(None, "방부", "시스템 트레이를 사용할 수 없어요.")
         sys.exit(1)
+
+    # 배경 스레드들이 큰 패키지를 동시에 처음 불러오다 깨지지 않게, 공통 하위 패키지를 먼저 (logic_core/imports.py)
+    loaded = preload(log=log.warning)
+    log.info("미리 불러옴: %s", ", ".join(loaded) or "(없음)")
 
     try:
         bangboo = BangbooApp(app)

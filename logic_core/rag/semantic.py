@@ -61,7 +61,9 @@ class FastEmbedder:
             if self._model is not None:
                 return
             try:
-                from fastembed import TextEmbedding
+                from logic_core.imports import heavy_import
+                with heavy_import():
+                    from fastembed import TextEmbedding
             except ImportError as e:
                 raise SemanticError("의미 검색을 쓰려면 fastembed 패키지가 필요해요 (pip install fastembed).") from e
             self.model_dir.mkdir(parents=True, exist_ok=True)

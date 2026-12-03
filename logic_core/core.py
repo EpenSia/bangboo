@@ -111,7 +111,9 @@ class AnthropicLLM:
 
     def __init__(self, model: str | None = None, max_tokens: int = 800, api_key: str | None = None,
                  doc_model: str | None = None, on_usage: Callable | None = None):
-        import anthropic  # 테스트에서는 필요 없도록 여기서 import
+        from logic_core.imports import heavy_import
+        with heavy_import():
+            import anthropic  # 테스트에서는 필요 없도록 여기서 import
 
         # api_key를 주면 그 키를, 없으면 ANTHROPIC_API_KEY 환경변수(.env)를 사용
         self.client = anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()

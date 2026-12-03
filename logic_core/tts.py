@@ -280,7 +280,9 @@ class EdgeEngine:
         if self.module is not None:
             return self.module
         try:
-            import edge_tts
+            from logic_core.imports import heavy_import
+            with heavy_import():
+                import edge_tts
         except ImportError as e:
             raise TtsError("Edge 음성을 쓰려면 edge-tts 패키지가 필요해요 (pip install edge-tts).") from e
         return edge_tts

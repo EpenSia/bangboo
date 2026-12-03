@@ -32,6 +32,7 @@ class Notice:
     emotion: str = "neutral"
     priority: str = "info"    # info / warn / urgent
     action: str | None = None  # 예: "open_settings:API 키" — 화면에서 버튼·메뉴로 처리
+    counts: bool = True       # False면 하루 알림 횟수에 넣지 않음 (생일처럼 1년에 한 번뿐인 것)
 
 
 class Trigger(Protocol):
@@ -146,11 +147,12 @@ class NoticeManager:
             urgent = notice.priority == "urgent"
             if self.state.do_not_disturb and not urgent:
                 continue
-            if not urgent and self.state.count >= self.policy.daily_limit:
+            limited = not urgent and notice.counts
+            if limited and self.state.count >= self.policy.daily_limit:
                 continue
             deliver.append(notice)
             self.state.fired.append(notice.id)
-            if not urgent:
+            if limited:
                 self.state.count += 1
             break   # 한 번에 하나씩만 말함 (말풍선이 겹치지 않게). 나머지는 다음 확인 때
 

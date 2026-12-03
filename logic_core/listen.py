@@ -357,7 +357,9 @@ class WhisperTranscriber:
                 self._model = self.loader(self.model_name, self.model_dir)
                 return
             try:
-                from faster_whisper import WhisperModel
+                from logic_core.imports import heavy_import
+                with heavy_import():
+                    from faster_whisper import WhisperModel
             except ImportError as e:
                 raise ListenError("음성 명령을 쓰려면 faster-whisper 패키지가 필요해요 (pip install faster-whisper).") from e
             self.model_dir.mkdir(parents=True, exist_ok=True)

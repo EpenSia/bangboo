@@ -58,6 +58,22 @@ def greeting_text(state: BangbooState, now: datetime) -> tuple[str, str]:
     return text, emotion
 
 
+def farewell_text(state: BangbooState, now: datetime) -> tuple[str, str]:
+    """종료할 때 인사 (문장, 감정). 시간대·기분·에너지에 따라 달라짐."""
+    sulky = state.mood <= SULKY_MOOD
+    if sulky:
+        return "…벌써 가요? 다음엔 조금 더 같이 있어 줘요. 잘 가요.", "sad"
+    if state.energy < LOW_ENERGY:
+        return "마침 배터리도 바닥이었어요. 충전하면서 푹 쉬고 있을게요. 또 불러 주세요!", "sleepy"
+    if now.hour >= 22 or now.hour < 5:
+        return "오늘도 정말 수고 많았어요. 좋은 꿈 꾸세요! 저도 이만 잠들게요.", "sleepy"
+    if now.hour < 11:
+        return "벌써 가요? 오늘 하루도 힘내요! 저는 이만 잠깐 잠들게요.", "happy"
+    if now.hour >= 17:
+        return "오늘도 고생 많았어요! 저녁 맛있게 먹고 푹 쉬어요. 저는 이만 잠들게요.", "happy"
+    return "수고했어요! 필요하면 언제든 다시 불러 주세요. 이만 잠들게요.", "happy"
+
+
 # ── 하루 첫 브리핑 (인사 + 오늘 날씨) ─────────────────────
 class DailyBriefingTrigger:
     """하루에 한 번: 오늘 아직 인사를 안 했으면 인사 + 날씨, 했으면 날씨만."""

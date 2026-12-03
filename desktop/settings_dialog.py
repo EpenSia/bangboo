@@ -1,6 +1,6 @@
 """방부 설정 창 (탭 구조).
 
-탭: 기억(사실·일 보기·고치기·지우기) / API 키 / 캐릭터(이름·성격·말소리) / 목소리(말소리를 실제 소리로) / 음성 명령(호출어) / MCP(다른 프로그램의 도구) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더) / 일반(자동 실행·모델·예산·알림 규칙, 맨 앞)
+탭: 단축키(전역 단축키) / 기억(사실·일 보기·고치기·지우기) / API 키 / 캐릭터(이름·성격·말소리) / 목소리(말소리를 실제 소리로) / 음성 명령(호출어) / MCP(다른 프로그램의 도구) / 외형(감정별 그림) / 앱(실행할 앱 등록) / 웹·문서(즐겨찾기·브라우저·문서 폴더) / 보안(감시·발견·격리) / 청소(임시 파일·메모리) / 문서 검색(RAG 폴더) / 일반(자동 실행·모델·예산·알림 규칙, 맨 앞)
 """
 
 from __future__ import annotations
@@ -15,13 +15,14 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.appearance import AppearanceStore
+from desktop.hotkey_tab import HotkeyTab
 from desktop.memory_tab import MemoryTab
 from desktop.settings_tabs import (
     AppearanceTab, AppsTab, CharacterTab, CleanupTab, DocumentsTab, GeneralTab, ListenTab, McpTab, SecurityTab, VoiceTab, WebTab,
 )
 from desktop.ui_logic import (
     TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG, TAB_SECURITY, TAB_VOICE, TAB_LISTEN, TAB_MCP,
-    TAB_MEMORY, TAB_WEB,
+    TAB_HOTKEY, TAB_MEMORY, TAB_WEB,
 )
 from logic_core.keystore import KeyStore, KeyStoreError, validate_api_key
 from logic_core.security.scanner import SecurityScanner
@@ -172,6 +173,8 @@ class SettingsDialog(QDialog):
     listen_changed = Signal()
     mcp_changed = Signal()
     mcp_reconnect_requested = Signal()
+    hotkeys_changed = Signal()
+    hotkeys_editing = Signal(bool)
 
     def __init__(self, store: KeyStore, settings: Settings, appearance: AppearanceStore,
                  scanner: SecurityScanner, parent=None, first_run: bool = False, defender=None,
@@ -232,6 +235,10 @@ class SettingsDialog(QDialog):
             self.mcp_tab.mcp_changed.connect(self.mcp_changed)
             self.mcp_tab.reconnect_requested.connect(self.mcp_reconnect_requested)
             self.tabs.addTab(self.mcp_tab, TAB_MCP)
+        self.hotkey_tab = HotkeyTab(settings)
+        self.hotkey_tab.hotkeys_changed.connect(self.hotkeys_changed)
+        self.hotkey_tab.editing.connect(self.hotkeys_editing)
+        self.tabs.addTab(self.hotkey_tab, TAB_HOTKEY)
         self.memory_tab = None
         if memory is not None:
             self.memory_tab = MemoryTab(memory)

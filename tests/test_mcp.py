@@ -174,3 +174,10 @@ def test_readonly_tools_skip_approval_when_allowed():
         assert registry.get("mcp_fake__peek").permission == "approve"      # 끄면 모두 허락받기
     finally:
         m.stop_all()
+
+
+def test_server_env_forces_utf8_but_user_wins():
+    from logic_core.mcp import server_env
+    env = server_env({"PATH": "x", "PYTHONIOENCODING": "cp949"}, {"TOKEN": "t"})
+    assert env["PYTHONUTF8"] == "1" and env["PYTHONIOENCODING"] == "utf-8" and env["TOKEN"] == "t" and env["PATH"] == "x"
+    assert server_env({}, {"PYTHONIOENCODING": "latin-1"})["PYTHONIOENCODING"] == "latin-1"

@@ -120,7 +120,9 @@ def validate_api_key(key: str) -> tuple[bool, str]:
     problem = check_key_format(key)
     if problem:
         return False, problem
-    import anthropic
+    from logic_core.imports import heavy_import
+    with heavy_import():
+        import anthropic
 
     try:
         anthropic.Anthropic(api_key=key.strip()).models.list(limit=1)

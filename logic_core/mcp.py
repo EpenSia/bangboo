@@ -171,6 +171,16 @@ def import_claude_desktop(text: str) -> tuple[list[tuple[McpServerConfig, dict[s
 
 
 # ── 클라이언트 (stdio) ────────────────────────────────────
+# MCP는 UTF-8 JSON을 주고받는데, 한국어 Windows에서 파이썬으로 만든 서버는 표준 입출력이 cp949라서
+# 한글·'—' 같은 글자를 쓰다가 죽거나 깨진다. 서버 쪽 파이썬이 UTF-8로 입출력하게 알려 준다.
+# (주인이 서버 설정에서 같은 이름을 직접 정했으면 그 값이 우선)
+UTF8_ENV = {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+
+
+def server_env(base, extra: dict) -> dict:
+    return {**base, **UTF8_ENV, **extra}
+
+
 class McpClient:
     """MCP 서버 하나와 연결. 요청마다 번호를 붙여 보내고, 배경 스레드가 답을 받아 짝을 맞춘다."""
 
@@ -195,7 +205,7 @@ class McpClient:
         try:
             self.proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env={**os.environ, **self.env}, cwd=self.cfg.cwd or None,
+                env=server_env(os.environ, self.env), cwd=self.cfg.cwd or None,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as e:

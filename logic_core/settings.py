@@ -18,6 +18,7 @@ from logic_core.rag.assistant import RagSettings
 from logic_core.triggers import NoticePolicy
 from logic_core.listen import ListenSettings
 from logic_core.mcp import McpSettings
+from logic_core.hotkeys import HotkeySettings
 from logic_core.tts import TtsSettings
 from logic_core.persona import CharacterProfile
 
@@ -85,6 +86,7 @@ class Settings:
     tts: TtsSettings = field(default_factory=TtsSettings)                # 목소리 (말소리를 실제 소리로)
     listen: ListenSettings = field(default_factory=ListenSettings)       # 음성 명령 ("방부야, ~해줘")
     mcp: McpSettings = field(default_factory=McpSettings)                # MCP 서버 (다른 프로그램의 도구)
+    hotkeys: HotkeySettings = field(default_factory=HotkeySettings)      # 전역 단축키 (기본 꺼짐)
     path: Path = Path("config/settings.json")   # 저장할 위치 (파일 내용에는 안 들어감)
 
     @classmethod
@@ -106,6 +108,7 @@ class Settings:
             tts=TtsSettings.from_dict(data.get("tts")),
             listen=ListenSettings.from_dict(data.get("listen")),
             mcp=McpSettings.from_dict(data.get("mcp")),
+            hotkeys=HotkeySettings.from_dict(data.get("hotkeys")),
             path=path,
         )
 
@@ -123,7 +126,7 @@ class Settings:
             "bookmarks": self.bookmarks, "browser": self.browser, "documents_dir": self.documents_dir,
             "cleanup": self.cleanup.to_dict(), "rag": self.rag.to_dict(), "general": self.general.to_dict(),
             "tts": self.tts.to_dict(), "listen": self.listen.to_dict(),
-            "mcp": self.mcp.to_dict(),
+            "mcp": self.mcp.to_dict(), "hotkeys": self.hotkeys.to_dict(),
         })
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
