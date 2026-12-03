@@ -1169,6 +1169,12 @@ class BangbooApp(QObject):
 
 
 def main() -> None:
+    # 묶음 점검: Bangboo.exe --selftest 결과파일  (build.ps1이 빌드 직후 실행. 창을 띄우지 않음)
+    if "--selftest" in sys.argv:
+        from logic_core.selftest import main as selftest
+        i = sys.argv.index("--selftest")
+        out = sys.argv[i + 1] if len(sys.argv) > i + 1 else None
+        sys.exit(selftest(out))
     # 어디서 실행되든(자동 실행, 바로가기) 사용자 폴더를 기준으로 data·config를 찾게
     # (개발 중: 프로젝트 폴더 / .exe: %LOCALAPPDATA%\BangbooButler)
     os.chdir(prepare_user_dir())

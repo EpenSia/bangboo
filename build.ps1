@@ -34,6 +34,15 @@ if ($LASTEXITCODE -ne 0) { throw "빌드에 실패했어요." }
 $exe = "dist\Bangboo\Bangboo.exe"
 if (-not (Test-Path $exe)) { throw "$exe 가 만들어지지 않았어요." }
 
+Step "묶음 점검 (음성 명령·의미 검색·목소리 등이 .exe에 들어갔는지)"
+$report = Join-Path $env:TEMP "bangboo_selftest.txt"
+Remove-Item $report -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath $exe -ArgumentList "--selftest", "`"$report`"" -Wait -PassThru
+if (Test-Path $report) { Get-Content $report -Encoding UTF8 | Write-Host }
+if ($p.ExitCode -eq 1) { throw "꼭 필요한 것이 .exe에 빠졌어요 (위 ✖ 줄). 나눠 주기 전에 고쳐야 해요." }
+elseif ($p.ExitCode -eq 2) { Write-Host "일부 기능이 빠졌어요 (위 △ 줄). 그 패키지를 설치하고 다시 빌드하면 들어가요." -ForegroundColor Yellow }
+elseif ($p.ExitCode -ne 0) { throw "묶음 점검이 실행되지 않았어요 (종료 코드 $($p.ExitCode))." }
+
 if ($CertThumbprint) {
     Step "코드 서명"
     signtool sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
