@@ -8,6 +8,8 @@ from PySide6.QtWidgets import (
     QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+from desktop import theme
+from desktop.theme_apply import hazard_strip
 from logic_core.chatlog import ChatLog, LogEntry
 
 HIDDEN_WHEN_SIMPLE = {"tool", "approval"}
@@ -21,10 +23,13 @@ class _Relay(QObject):
 class ChatLogWindow(QWidget):
     def __init__(self, log: ChatLog, name: callable):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+        self.setObjectName("ChatLogWindow")
         self.log = log
         self.name = name                    # 지금 캐릭터 이름 (설정에서 바뀔 수 있어서 함수로)
         self.setWindowTitle("방부 대화 기록 — 끄면 사라져요")
         self.resize(520, 620)
+
+        self.hazard = hazard_strip(self)
 
         self.search = QLineEdit()
         self.search.setPlaceholderText("찾기")
@@ -41,7 +46,7 @@ class ChatLogWindow(QWidget):
         self.view.setOpenLinks(False)
 
         self.info = QLabel()
-        self.info.setStyleSheet("color:#7a8a89")
+        self.info.setStyleSheet(f"color:{theme.current().quiet}")
         copy = QPushButton("전부 복사")
         copy.clicked.connect(self._copy)
         clear = QPushButton("지우기")
@@ -52,6 +57,7 @@ class ChatLogWindow(QWidget):
         bottom.addWidget(clear)
 
         layout = QVBoxLayout(self)
+        layout.addWidget(self.hazard)
         layout.addLayout(top)
         layout.addWidget(self.view, 1)
         layout.addLayout(bottom)
@@ -70,11 +76,14 @@ class ChatLogWindow(QWidget):
     def render(self, *_args) -> None:
         q = self.search.text().strip()
         items = [e for e in self.log.entries(q) if self._visible(e)]
+        quiet = theme.current().quiet
         if items:
-            self.view.setHtml("".join(ChatLog.entry_html(e, self.name()) for e in items))
+            self.view.setHtml("".join(ChatLog.entry_html(e, self.name(), theme.current().chat_colors) for e in items))
+        elif not self.log.entries(q):
+            msg = "찾는 말이 없어요." if q else "아직 오간 말이 없어요. 이 기록은 방부를 끄면 사라져요."
+            self.view.setHtml(f"<p style='color:{quiet}'>{msg}</p>")
         else:
-            self.view.setHtml(self.log.to_html(q, self.name()) if not self.log.entries(q) else
-                              "<p style='color:#7a8a89'>보이는 말이 없어요.</p>")
+            self.view.setHtml(f"<p style='color:{quiet}'>보이는 말이 없어요.</p>")
         self._scroll_end()
         self._update_info()
 
@@ -87,7 +96,7 @@ class ChatLogWindow(QWidget):
         if len(self.log) == 1 or self.view.toPlainText().startswith(("아직", "찾는", "보이는")):
             self.render()
             return
-        self.view.append(ChatLog.entry_html(entry, self.name()))
+        self.view.append(ChatLog.entry_html(entry, self.name(), theme.current().chat_colors))
         if at_end:                       # 위로 올려서 읽는 중이면 끌어내리지 않음
             self._scroll_end()
         self._update_info()
@@ -108,5 +117,7 @@ class ChatLogWindow(QWidget):
         self.render()
 
     def showEvent(self, event) -> None:
+        self.hazard.setVisible(theme.current().id == "retro")
+        self.info.setStyleSheet(f"color:{theme.current().quiet}")
         self.render()
         super().showEvent(event)

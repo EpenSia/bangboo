@@ -38,6 +38,7 @@ class GeneralSettings:
     check_updates: bool = True      # 하루 한 번 새 버전 확인 (GitHub Releases)
     screen_permission: str = "approve"   # 화면 설명: approve(찍을 때마다 허락) / notify(알리고 바로)
     web_permission: str = "approve"      # 웹 페이지 읽기(링크 요약): approve / notify
+    theme: str = "retro"                 # 화면 테마: retro(브라운관·카세트) / classic(처음 디자인)
 
     @classmethod
     def from_dict(cls, data: dict | None) -> GeneralSettings:
@@ -61,6 +62,7 @@ class GeneralSettings:
             else "approve",
             web_permission=data.get("web_permission") if data.get("web_permission") in ("approve", "notify")
             else "approve",
+            theme=data.get("theme") if data.get("theme") in ("retro", "classic") else "retro",
         )
 
     def to_dict(self) -> dict:

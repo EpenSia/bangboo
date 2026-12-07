@@ -27,7 +27,7 @@ from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
 from desktop.single_instance import SingleInstanceServer, notify_running_instance
 from desktop.ui_logic import (
-    wants_quit, HOTKEY_MESSAGES, QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_HOTKEY, TAB_MEMORY, wants_chat_log, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
+    wants_play, wants_quit, HOTKEY_MESSAGES, QUICK_ACTIONS, SETTINGS_COMMANDS, TAB_HOTKEY, TAB_MEMORY, wants_chat_log, TAB_API, TAB_APPEARANCE, TAB_APPS, TAB_CHARACTER, TAB_CLEANUP, TAB_GENERAL, TAB_RAG,
     TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
@@ -36,6 +36,10 @@ from desktop.ui_logic import (
 )
 from desktop.listen import MicListener
 from desktop.chatlog_window import ChatLogWindow
+from desktop.effects import play_fx
+from desktop import theme
+from desktop.theme_apply import apply_theme
+from desktop.play_window import TAB_RPS, TAB_SNACK, PlayWindow
 from desktop.hotkeys import HotkeyController
 from desktop.clipboard_bridge import ClipboardBridge, GuiCaller
 from desktop.screen_watch import ForegroundTracker, OwnWindowHider
@@ -75,6 +79,7 @@ from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
 from logic_core.mcp import McpManager, SecretStore
 from logic_core.browser import make_current_page_tool
 from logic_core.chatlog import ChatLog
+from logic_core.play import SNACKS, PlayBook
 from logic_core.imports import preload
 from logic_core.anniversary import AnniversaryTrigger
 from logic_core.memory_admin import MemoryEditor, make_forget_tool, make_search_memory_tool
@@ -96,6 +101,8 @@ APP_HELP = [
     ("/general", "설정 창의 '일반' 탭 열기 (자동 실행, 모델, 예산, 알림 규칙)"),
     ("/usage", "이번 달 API 사용량·예상 비용"),
     ("/dnd", "방해 금지 모드 켜기·끄기 (켜면 긴급 알림만 말해요)"),
+    ("/play", "놀아주기 창 (가위바위보·반응속도·숫자 맞히기). '놀자', '가위바위보 하자'도 같음"),
+    ("/snack", "간식 주기 (기본 간식은 하루 3번, 특별 간식은 포인트로). '간식 줄게'도 같음"),
     ("/log", "대화 기록 창 열기 (켜 있는 동안 오간 말, 끄면 사라짐. '대화 기록 보여줘'도 같음)"),
     ("/focus", "집중 모드: /focus 25 (25분+휴식 5분), /focus 50 10 4 (50분·10분 4번), /focus stop·pause·resume"),
     ("/mute", "목소리(소리) 켜기·끄기 (/voice: 설정 창의 '목소리' 탭)"),
@@ -152,6 +159,7 @@ class BangbooApp(QObject):
 
         # ── 로직코어 준비 ──
         self.settings = Settings.load()
+        apply_theme(self.app, self.window, self.settings.general.theme)   # 레트로/클래식 (desktop/theme.py)
         self.usage = UsageTracker()
         # ── 목소리: 말소리('웅나나!')를 소리로 (만든 소리는 data/tts_cache에 보관) ──
         self.synth = Synthesizer(log=log.info)
@@ -197,6 +205,9 @@ class BangbooApp(QObject):
         self._register_web_read_tools()
         # 집중 모드 (뽀모도로): 집중하는 동안 방해 금지, 끝나면 알림
         self.focus = FocusTimer()
+        # 놀아주기·간식 (포인트·기록은 data/play.json)
+        self.play = PlayBook()
+        self.play_window: PlayWindow | None = None
         self._focus_key = None
         tools.register(make_focus_tool(self.focus, on_start=self._dnd_now, on_change=self.focus_changed.emit))
         self.focus_changed.connect(self._sync_focus)
@@ -333,6 +344,12 @@ class BangbooApp(QObject):
                 self.foreground.last_window, self.clipboard.ops()))
 
     def _on_general_changed(self) -> None:
+        if self.settings.general.theme != theme.current().id:     # 화면 테마가 바뀜
+            apply_theme(self.app, self.window, self.settings.general.theme)
+            if self.settings_dialog is not None:     # 열려 있는 설정창도 HUD ↔ 탭 모양 전환
+                self.settings_dialog.refresh_theme()
+            if self.play_window is not None:
+                self.play_window.refresh_theme()
         self._register_screen_tool()          # 화면 보여 주기 권한이 바뀌었을 수 있음
         self._register_web_read_tools()       # 웹 페이지 읽기 권한도
         g = self.settings.general
@@ -664,6 +681,10 @@ class BangbooApp(QObject):
         if wants_quit(text):                            # "/quit", "종료해줘", "방부 꺼줘" → 인사하고 종료
             self.quit()
             return
+        play_tab = wants_play(text)                     # "놀자", "간식 줄게", "/play" → 놀이 창 (LLM 없이)
+        if play_tab:
+            self.open_play(play_tab)
+            return
         if wants_chat_log(text):                        # "/log", "대화 기록 보여줘"
             self.open_chat_log()
             return
@@ -820,6 +841,9 @@ class BangbooApp(QObject):
             ("빠른 부탁", [(label, (lambda *_, t=text: self._quick(t))) for label, text in QUICK_ACTIONS]),
             self._focus_menu(),
             ("보이기 / 숨기기", self._toggle_window),
+            ("놀아주기", lambda *_: self.open_play(TAB_RPS)),
+            ("간식 주기", [(f"{x.emoji} {x.name}" + (f" ({x.price}P)" if x.price else ""), (lambda *_, i=x.id: self.feed(i)))
+                        for x in SNACKS]),
             ("대화 기록", lambda *_: self.open_chat_log()),
             ("상태 보기", self._show_state),
             ("설정", lambda: self.open_settings()),
@@ -874,6 +898,42 @@ class BangbooApp(QObject):
             elif copied == "busy":
                 self._notice("단축키를 떼고 나서 복사하려 했는데 계속 눌려 있었어요. 복사해 둔 글로 할게요.")
             self._quick(HOTKEY_MESSAGES[action])
+
+    # ── 놀아주기·간식 ─────────────────────────────────────
+    def open_play(self, tab: str | None = None) -> None:
+        if self.play_window is None:
+            self.play_window = PlayWindow(self.play, self._energy_now, name=lambda: self.settings.character.name)
+            self.play_window.outcome.connect(self._on_play_outcome)
+        self.play_window.open_tab(tab or TAB_SNACK)
+
+    def _energy_now(self) -> float:
+        self.core.state.tick()
+        return self.core.state.energy
+
+    def feed(self, snack_id: str) -> None:
+        """메뉴에서 바로 간식 주기 (놀이 창 없이)."""
+        self._on_play_outcome(self.play.feed(snack_id))
+        if self.play_window is not None:
+            self.play_window.refresh()
+
+    @Slot(object)
+    def _on_play_outcome(self, out) -> None:
+        if any(out.effect):
+            self.core.state.apply_effect(*out.effect)
+            try:
+                self.core.state.save(self.core.data_dir / "state.json")
+            except OSError:
+                log.warning("상태 저장 실패", exc_info=True)
+        if not out.announce:
+            return
+        self.window.show()
+        self._say(out.text, out.emotion)
+        if out.fx:
+            lead = next((x.emoji for x in SNACKS if out.text.startswith(x.emoji)), "")
+            try:
+                play_fx(self.window, self.window.character, out.fx, lead)
+            except Exception:
+                log.exception("화면 효과 실패")
 
     @Slot(str)
     def _notice(self, text: str) -> None:
@@ -1007,6 +1067,13 @@ class BangbooApp(QObject):
         if not self.window.busy:                 # 대답을 만드는 중이면 끝난 뒤에 (말풍선이 겹치지 않게)
             for event in self.focus.poll():
                 log.info("집중 모드: %s", event.kind)
+                if event.focus_minutes:                  # 집중을 끝냄 → 간식 포인트 + 칭찬
+                    got = self.play.focus_reward(event.focus_minutes)
+                    self.core.state.apply_effect(8, 0, 1)
+                    if got:
+                        event.text += f" 간식 포인트 +{got}! (지금 {self.play.points}점)"
+                    if self.play_window is not None:
+                        self.play_window.refresh()
                 self.tray.showMessage(f"🍅 {self.core.profile.name}", event.text)
                 self.window.show()
                 self.window.raise_()
@@ -1149,6 +1216,8 @@ class BangbooApp(QObject):
         log.info("방부 종료")
         if self.chatlog_window is not None:
             self.chatlog_window.close()
+        if self.play_window is not None:
+            self.play_window.close()
         self.chatlog.clear()                 # 대화 기록은 남기지 않음
         self.notice_timer.stop()
         self.reminder_timer.stop()

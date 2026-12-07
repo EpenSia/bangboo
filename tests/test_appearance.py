@@ -109,3 +109,35 @@ def test_settings_target(text, tab):
 ])
 def test_settings_target_ignores(text):
     assert settings_target(text) is None
+
+
+# ── 내보내기 ──
+def test_export_image_uses_applied_picture_and_source_extension(tmp_path):
+    src = tmp_path / "me.gif"
+    src.write_bytes(b"GIF89a-fake")
+    store = AppearanceStore(tmp_path / "custom")
+    store.set_image("happy", src)
+    saved = store.export_image("happy", tmp_path / "out" / "bangboo_happy.png")   # 확장자를 잘못 골라도
+    assert saved.name == "bangboo_happy.gif" and saved.read_bytes() == b"GIF89a-fake"
+
+
+def test_export_default_picture_when_no_custom(tmp_path):
+    store = AppearanceStore(tmp_path / "custom")
+    path = store.applied_image("neutral")
+    if path is None:      # 기본 그림이 없는 환경이면 오류로 알려 줌
+        with pytest.raises(AppearanceError):
+            store.export_image("neutral", tmp_path / "x.png")
+    else:
+        assert store.export_image("neutral", tmp_path / f"x{path.suffix}").read_bytes() == path.read_bytes()
+
+
+def test_export_all_zip_has_every_emotion(tmp_path):
+    import zipfile
+    src = tmp_path / "me.png"
+    src.write_bytes(b"\x89PNG-fake")
+    store = AppearanceStore(tmp_path / "custom")
+    store.set_image("neutral", src)          # '보통'만 바꿔도 모든 표정이 이 그림
+    names = store.export_all(tmp_path / "all")  # .zip 없이 줘도 붙여 줌
+    assert sorted(names) == sorted(f"{e}.png" for e in EMOTIONS)
+    with zipfile.ZipFile(tmp_path / "all.zip") as zf:
+        assert zf.read("sad.png") == b"\x89PNG-fake"

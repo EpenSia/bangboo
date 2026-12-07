@@ -55,6 +55,7 @@ class FocusSession:
 class FocusEvent:
     kind: str        # "break" (집중 끝 → 쉬기), "focus" (쉬기 끝 → 다음 집중), "done"
     text: str
+    focus_minutes: int = 0   # 이번에 끝낸 집중 시간 (간식 포인트 보상용, 쉬는 시간만 끝났으면 0)
 
 
 def clamp(value, lo: int, hi: int, default: int) -> int:
@@ -201,10 +202,14 @@ class FocusTimer:
         with self._lock:
             events: list[FocusEvent] = []
             now = self.now()
+            finished = 0
             while self.session is not None and self.session.paused_left is None and now >= self.session.ends_at():
+                if self.session.phase == "focus":
+                    finished += self.session.focus_min
                 events.append(self._advance())
             if events:
                 self._save()
+                events[-1].focus_minutes = finished
             return events[-1:]
 
     def _advance(self) -> FocusEvent:

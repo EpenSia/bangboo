@@ -77,14 +77,17 @@ class ChatLog:
 
     # ── 보여 주기 ─────────────────────────────────────────
     @staticmethod
-    def entry_html(e: LogEntry, name: str = "방부") -> str:
+    def entry_html(e: LogEntry, name: str = "방부", colors: dict | None = None) -> str:
+        """colors: 테마별 색 {종류: 색, 'time': 시각 색} (없으면 밝은 배경용 기본색)."""
+        colors = colors or {}
         label, color = KINDS.get(e.kind, KINDS["notice"])
+        color = colors.get(e.kind, color)
         if e.kind == "bangboo":
             label = name
         body = html.escape(e.text).replace("\n", "<br>")
         dim = e.kind in ("tool", "approval")
-        style = "color:#7a8a89;" if dim else ""
-        return (f"<p style='margin:4px 0;{style}'><span style='color:#9aa5a4'>{e.time:%H:%M:%S}</span> "
+        style = f"color:{colors.get('tool', '#7a8a89')};" if dim else ""
+        return (f"<p style='margin:4px 0;{style}'><span style='color:{colors.get('time', '#9aa5a4')}'>{e.time:%H:%M:%S}</span> "
                 f"<b style='color:{color}'>{html.escape(label)}</b> {body}</p>")
 
     def to_html(self, query: str = "", name: str = "방부") -> str:

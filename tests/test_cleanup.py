@@ -78,7 +78,17 @@ def test_missing_root_is_fine(tmp_path):
 
 
 # ── 도구 ──────────────────────────────────────────────────
-def test_cleanup_tool_needs_approval_and_shows_estimate(temp):
+def test_cleanup_tool_needs_approval_and_shows_estimate(tmp_path):
+    # 도구는 실제 현재 시각으로 '며칠 지났는지' 따지므로, 이 테스트의 파일은 지금 기준으로 만든다
+    # (고정 날짜 NOW 기준으로 만들면 며칠 뒤에는 '최근 파일'도 오래된 파일이 되어 실패함)
+    now = datetime.now()
+    temp = tmp_path / "Temp"
+    for path, size, days in ((temp / "old1.tmp", 1000, 10), (temp / "setup_123" / "old2.dat", 2000, 10),
+                             (temp / "recent.tmp", 500, 1)):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * size)
+        t = (now - timedelta(days=days)).timestamp()
+        os.utime(path, (t, t))
     tool = make_cleanup_tool(lambda: 3, roots=lambda: [temp])
     assert tool.permission == "approve"
     reg = ToolRegistry()

@@ -18,9 +18,10 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from desktop import autostart
+from desktop import autostart, theme
 from desktop.appearance import EMOTION_LABELS, EMOTIONS, AppearanceError, AppearanceStore, check_image_file
 from desktop.character import load_movie, load_pixmap
+from desktop.theme import THEME_NAMES, accent as theme_accent, box_qss
 from desktop.ui_logic import IMAGE_EXTS, find_character_image
 from logic_core.abilities.apps import (
     MAX_APP_NAME_LEN, default_launcher, list_start_menu_apps, parse_aliases, validate_app_entry,
@@ -96,7 +97,7 @@ class CharacterTab(QWidget):
 
         self.preview = QLabel()
         self.preview.setTextFormat(Qt.TextFormat.RichText)
-        self.preview.setStyleSheet("background:#FFFDF5; border:1px solid #2F5E5A; border-radius:8px; padding:6px;")
+        self.preview.setStyleSheet(box_qss())
         self.voice.currentIndexChanged.connect(self._update_preview)
 
         save = QPushButton("저장")
@@ -116,7 +117,7 @@ class CharacterTab(QWidget):
         note = QLabel("말소리는 '웅나나!(안녕하세요!)'처럼 말풍선에 붙는 소리예요. "
                       "'사람처럼 말하기'를 고르면 소리 없이 뜻만 보여요.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#5b6b6a")
+        note.setStyleSheet(f"color:{theme.current().quiet}")
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -167,7 +168,13 @@ class CharacterTab(QWidget):
         lines = []
         for text, emotion in PREVIEW_LINES:
             speech = make_speech(text, emotion, pack)
-            lines.append(f"<b>{html.escape(speech)}</b> ({text})" if speech else text)
+            if speech:
+                if theme.current().id == "retro":
+                    lines.append(f"<b style='color:{theme.LIME}'>▶ {html.escape(speech)}</b> ({text})")
+                else:
+                    lines.append(f"<b>{html.escape(speech)}</b> ({text})")
+            else:
+                lines.append(text)
         self.preview.setText("<br>".join(lines))
 
     def _save(self) -> None:
@@ -200,6 +207,12 @@ def qt_can_open(path: Path) -> bool:
     return QImageReader(str(path)).canRead()
 
 
+def _downloads_dir() -> Path:
+    """기본 저장 위치: 다운로드 폴더 (없으면 홈)."""
+    d = Path.home() / "Downloads"
+    return d if d.is_dir() else Path.home()
+
+
 class EmotionSlot(QFrame):
     """감정 하나의 그림 칸: 미리보기 + 드래그 앤 드롭 + 파일 찾기 + 기본값."""
 
@@ -213,16 +226,18 @@ class EmotionSlot(QFrame):
         self._movie: QMovie | None = None
         self.setAcceptDrops(True)
         self.setFrameShape(QFrame.Shape.StyledPanel)
-        self.setStyleSheet("EmotionSlot { border:2px dashed #9BB8B3; border-radius:10px; }")
+        self._apply_idle_border()
 
         self.image = QLabel()
         self.image.setFixedSize(self.PREVIEW, self.PREVIEW)
         self.image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title = QLabel(f"<b>{EMOTION_LABELS[emotion]}</b> <span style='color:#7a8a89'>{emotion}</span>")
+        self.title = QLabel(
+            f"<b>{EMOTION_LABELS[emotion]}</b> <span style='color:{theme.current().quiet}'>{emotion}</span>"
+        )
         self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.source = QLabel()
         self.source.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.source.setStyleSheet("color:#7a8a89; font-size:11px")
+        self.source.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         browse = QPushButton("파일 찾기")
         browse.clicked.connect(self._browse)
@@ -231,15 +246,28 @@ class EmotionSlot(QFrame):
         buttons = QHBoxLayout()
         buttons.addWidget(browse)
         buttons.addWidget(self.reset_button)
+        self.save_button = QPushButton("⬇ 내려받기")
+        self.save_button.setToolTip("지금 적용된 이 표정 그림을 파일로 저장해요")
+        self.save_button.clicked.connect(self._save)
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.image, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(self.title)
         layout.addWidget(self.source)
         layout.addLayout(buttons)
+        layout.addWidget(self.save_button)
         self.refresh()
 
+    def _apply_idle_border(self) -> None:
+        if theme.current().id == "retro":
+            self.setStyleSheet(
+                f"EmotionSlot {{ border:2px dashed {theme.CYAN}; border-radius:10px; background:#101014; }}"
+            )
+        else:
+            self.setStyleSheet("EmotionSlot { border:2px dashed #9BB8B3; border-radius:10px; }")
+
     def refresh(self) -> None:
+        self._apply_idle_border()
         if self._movie is not None:
             self._movie.stop()
             self.image.clear()
@@ -262,6 +290,7 @@ class EmotionSlot(QFrame):
         else:
             self.source.setText("기본 그림")
         self.reset_button.setEnabled(custom is not None)
+        self.save_button.setEnabled(path is not None)
 
     def _apply(self, file_path: str) -> None:
         try:
@@ -285,6 +314,23 @@ class EmotionSlot(QFrame):
         self.store.reset(self.emotion)
         self.changed.emit()
 
+    def _save(self) -> None:
+        source = self.store.applied_image(self.emotion)
+        if source is None:
+            return
+        ext = source.suffix.lower()
+        default = str(_downloads_dir() / f"bangboo_{self.emotion}{ext}")
+        file_path, _ = QFileDialog.getSaveFileName(self, f"'{EMOTION_LABELS[self.emotion]}' 그림 내려받기", default,
+                                                   f"그림 (*{ext})")
+        if not file_path:
+            return
+        try:
+            saved = self.store.export_image(self.emotion, file_path)
+        except (AppearanceError, OSError) as e:
+            QMessageBox.warning(self, "방부", f"저장하지 못했어요: {e}")
+            return
+        QMessageBox.information(self, "방부", f"저장했어요!\n{saved}")
+
     # 드래그 앤 드롭
     @staticmethod
     def _dropped_file(event) -> str | None:
@@ -296,11 +342,16 @@ class EmotionSlot(QFrame):
 
     def dragEnterEvent(self, event) -> None:
         if self._dropped_file(event):
-            self.setStyleSheet("EmotionSlot { border:2px solid #2F5E5A; border-radius:10px; background:#EAF7F3; }")
+            if theme.current().id == "retro":
+                self.setStyleSheet(
+                    f"EmotionSlot {{ border:2px solid {theme.LIME}; border-radius:10px; background:#202026; }}"
+                )
+            else:
+                self.setStyleSheet("EmotionSlot { border:2px solid #2F5E5A; border-radius:10px; background:#EAF7F3; }")
             event.acceptProposedAction()
 
     def dragLeaveEvent(self, event) -> None:
-        self.setStyleSheet("EmotionSlot { border:2px dashed #9BB8B3; border-radius:10px; }")
+        self._apply_idle_border()
 
     def dropEvent(self, event) -> None:
         self.dragLeaveEvent(event)
@@ -334,7 +385,11 @@ class AppearanceTab(QWidget):
 
         reset_all = QPushButton("모두 기본 그림으로")
         reset_all.clicked.connect(self._reset_all)
+        export_all = QPushButton("⬇ 전체 내려받기 (zip)")
+        export_all.setToolTip("지금 적용된 7가지 표정 그림을 zip 하나로 저장해요. 압축을 풀어 다시 끌어다 놓으면 복원돼요.")
+        export_all.clicked.connect(self._export_all)
         buttons = QHBoxLayout()
+        buttons.addWidget(export_all)
         buttons.addStretch()
         buttons.addWidget(reset_all)
 
@@ -348,6 +403,21 @@ class AppearanceTab(QWidget):
         for slot in self.slots:   # '보통'을 바꾸면 다른 칸 미리보기도 바뀌므로 전부 새로 그림
             slot.refresh()
         self.appearance_changed.emit()
+
+    def _export_all(self) -> None:
+        default = str(_downloads_dir() / "bangboo_appearance.zip")
+        file_path, _ = QFileDialog.getSaveFileName(self, "외형 전체 내려받기", default, "zip 파일 (*.zip)")
+        if not file_path:
+            return
+        try:
+            names = self.store.export_all(file_path)
+        except (AppearanceError, OSError) as e:
+            QMessageBox.warning(self, "방부", f"저장하지 못했어요: {e}")
+            return
+        saved = Path(file_path)
+        if saved.suffix.lower() != ".zip":
+            saved = saved.with_suffix(".zip")
+        QMessageBox.information(self, "방부", f"{len(names)}개 그림을 저장했어요!\n{saved}")
 
     def _reset_all(self) -> None:
         answer = QMessageBox.question(self, "방부", "모든 표정을 기본 그림으로 되돌릴까요?")
@@ -454,7 +524,7 @@ class AppsTab(QWidget):
 
         note = QLabel("방부는 여기 등록된 앱만 실행해요. 이름이나 별칭으로 \"ZZZ 켜줘\"처럼 부르면 돼요.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#5b6b6a")
+        note.setStyleSheet(f"color:{theme.current().quiet}")
 
         layout = QVBoxLayout(self)
         layout.addWidget(note)
@@ -599,7 +669,7 @@ class WebTab(QWidget):
         self.browser = QComboBox()
         self.browser.activated.connect(self._save_browser)
         browser_note = QLabel("앱 탭에 등록한 브라우저(.exe) 중에서 고를 수 있어요.")
-        browser_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        browser_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         # 즐겨찾기
         self.table = QTableWidget(0, 3)
@@ -660,11 +730,11 @@ class WebTab(QWidget):
         site_note = QLabel("\"카카오맵 열어줘\"처럼 말하면 여기 등록된 사이트를 열어요. "
                            "목록에 없는 주소는 열기 전에 꼭 허락을 받아요.")
         site_note.setWordWrap(True)
-        site_note.setStyleSheet("color:#5b6b6a")
+        site_note.setStyleSheet(f"color:{theme.current().quiet}")
         docs_note = QLabel("\"여행 계획 짜서 메모장에 써줘\"라고 하면 이 폴더에 .txt로 저장하고 열어요. "
                            "기존 파일은 덮어쓰지 않아요.")
         docs_note.setWordWrap(True)
-        docs_note.setStyleSheet("color:#5b6b6a")
+        docs_note.setStyleSheet(f"color:{theme.current().quiet}")
 
         layout = QVBoxLayout(self)
         layout.addLayout(top)
@@ -872,7 +942,7 @@ class SecurityTab(QWidget):
         self.findings.itemSelectionChanged.connect(self._show_detail)
         self.detail = QLabel("발견 항목을 고르면 이유가 여기에 나와요.")
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet("background:#FFFDF5; border:1px solid #9BB8B3; border-radius:6px; padding:6px;")
+        self.detail.setStyleSheet(box_qss())
 
         actions = QHBoxLayout()
         self.action_buttons = []
@@ -942,10 +1012,12 @@ class SecurityTab(QWidget):
                 "# 공개 목록 예: abuse.ch (MalwareBazaar·ThreatFox·URLhaus), KISA 보호나라 공지\n",
                 encoding="utf-8")
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve())))
+
     def refresh(self) -> None:
+        self.detail.setStyleSheet(box_qss())
         status = self.defender.get() if self.defender else None
         text = status.summary() if status else "확인하지 못함 (잠시 뒤 새로고침하거나, 다른 백신을 쓰는 중일 수 있어요)"
-        color = "#C0392B" if status and status.realtime is False and not status.other_antivirus else "#2F5E5A"
+        color = "#C0392B" if status and status.realtime is False and not status.other_antivirus else theme_accent()
         self.defender_label.setText(f"Windows Defender: <span style='color:{color}'><b>{html.escape(text)}</b></span>")
         state = self.scanner.state
         for widget, value in ((self.enabled, state.enabled), (self.autoruns, state.watch_autoruns),
@@ -1113,7 +1185,7 @@ class CleanupTab(QWidget):
         memory_note = QLabel("RAM은 Windows가 자동으로 관리해요. 억지로 비우면 효과가 잠깐이고 오히려 느려질 수 있어서, "
                              "방부는 많이 쓰는 프로그램을 알려 드리는 것까지만 해요.")
         memory_note.setWordWrap(True)
-        memory_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        memory_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         # 임시 파일
         self.plan = QLabel()
@@ -1136,7 +1208,7 @@ class CleanupTab(QWidget):
         for label, days in AGE_CHOICES:
             self.age.addItem(label, days)
         self.last = QLabel()
-        self.last.setStyleSheet("color:#5b6b6a")
+        self.last.setStyleSheet(f"color:{theme.current().quiet}")
         for widget in (self.every, self.age):
             widget.activated.connect(self._save_options)
         self.auto.toggled.connect(self._save_options)
@@ -1151,7 +1223,7 @@ class CleanupTab(QWidget):
         temp_note = QLabel(f"정리 위치: {html.escape(roots)}<br>최근 파일과 지금 쓰고 있는 파일은 건드리지 않아요. "
                            "지운 파일은 되돌릴 수 없어요.")
         temp_note.setWordWrap(True)
-        temp_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        temp_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("<b>메모리 (RAM)</b>"))
@@ -1266,7 +1338,7 @@ class DocumentsTab(QWidget):
 
         self.status = QLabel()
         self.status.setWordWrap(True)
-        self.status.setStyleSheet("color:#5b6b6a")
+        self.status.setStyleSheet(f"color:{theme.current().quiet}")
 
         # 의미 검색 (임베딩)
         self.meaning = QCheckBox("뜻으로도 찾기 (의미 검색) — 낱말이 달라도 뜻이 가까운 부분을 찾아요")
@@ -1279,7 +1351,7 @@ class DocumentsTab(QWidget):
         self.meaning_model.activated.connect(self._change_meaning_model)
         self.meaning_status = QLabel()
         self.meaning_status.setWordWrap(True)
-        self.meaning_status.setStyleSheet("color:#5b6b6a")
+        self.meaning_status.setStyleSheet(f"color:{theme.current().quiet}")
         self.meaning.setEnabled(semantic is not None)
         self.meaning_model.setEnabled(semantic is not None)
 
@@ -1290,7 +1362,7 @@ class DocumentsTab(QWidget):
         self.results = QLabel()
         self.results.setWordWrap(True)
         self.results.setTextFormat(Qt.TextFormat.RichText)
-        self.results.setStyleSheet("background:#FFFDF5; border:1px solid #9BB8B3; border-radius:6px; padding:6px;")
+        self.results.setStyleSheet(box_qss())
 
         layout = QVBoxLayout(self)
         layout.addWidget(self.enabled)
@@ -1316,6 +1388,7 @@ class DocumentsTab(QWidget):
         super().showEvent(event)
 
     def refresh(self) -> None:
+        self.results.setStyleSheet(box_qss())
         rag = self.settings.rag
         self.enabled.blockSignals(True)
         self.enabled.setChecked(rag.enabled)
@@ -1442,13 +1515,14 @@ class DocumentsTab(QWidget):
         if not hits:
             self.results.setText("찾은 내용이 없어요.")
             return
+        quiet = theme.current().quiet
         rows = []
         for h in hits:
             preview = html.escape(h.text[:160]).replace("\n", " ")
             rows.append(f"<b>{html.escape(Path(h.path).name)}</b> ({h.start_line}~{h.end_line}줄) "
-                        f"<span style='color:#7a8a89'>{preview}…</span>")
+                        f"<span style='color:{quiet}'>{preview}…</span>")
         how = "낱말 + 뜻" if use else "낱말"
-        self.results.setText(f"<span style='color:#7a8a89'>검색 방식: {how}</span><br>" + "<br>".join(rows))
+        self.results.setText(f"<span style='color:{quiet}'>검색 방식: {how}</span><br>" + "<br>".join(rows))
 
 
 # ── 일반 탭 ───────────────────────────────────────────────
@@ -1473,7 +1547,7 @@ class GeneralTab(QWidget):
             self.model_chat.addItem(label, model)
             self.model_docs.addItem(label, model)
         model_note = QLabel("일상 대화는 Haiku로도 충분해요. 비용이 Sonnet의 약 1/20이에요.")
-        model_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        model_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         # 예산
         self.budget = QDoubleSpinBox()
@@ -1491,7 +1565,7 @@ class GeneralTab(QWidget):
         usage_row.addWidget(self.usage_label, 1)
         usage_row.addWidget(usage_refresh)
         usage_note = QLabel("가격표로 계산한 예상치예요. 실제 청구액은 Claude Console에서 확인해 주세요.")
-        usage_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        usage_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         # 알림 규칙
         self.quiet_start = QTimeEdit()
@@ -1515,13 +1589,18 @@ class GeneralTab(QWidget):
         for key, label in SCREEN_PERMISSIONS.items():
             self.screen.addItem(label, key)
         self.screen.setToolTip("'이 화면 뭐야?'처럼 물으면 보던 창을 찍어 Claude에게 보여 줘요. 파일로 저장하지 않아요.")
+        self.theme = QComboBox()
+        for key, label in THEME_NAMES.items():
+            self.theme.addItem(label, key)
+        self.theme.setToolTip("레트로: 어두운 브라운관 화면과 카세트테이프 라벨 느낌 / 클래식: 처음의 밝은 디자인\n"
+                              "바로 바뀌어요. 이미 열려 있던 창 일부는 다시 열면 바뀌어요.")
         self.web = QComboBox()
         for key, label in WEB_PERMISSIONS.items():
             self.web.addItem(label, key)
         self.web.setToolTip("'이 링크 요약해줘'처럼 주소를 주면 그 페이지 글을 가져와요. 허락 창에 사이트와 주소가 보여요.\n"
                             "(지금 보는 페이지 읽기는 브라우저에서 온 주소라 알리고 바로 읽어요)")
         version = QLabel(f"방부 집사 v{__version__}")
-        version.setStyleSheet("color:#7a8a89")
+        version.setStyleSheet(f"color:{theme.current().quiet}")
 
         form = QFormLayout()
         form.addRow("", self.autostart)
@@ -1535,6 +1614,7 @@ class GeneralTab(QWidget):
         form.addRow("조용한 시간", quiet_row)
         form.addRow("하루 알림 수", self.daily_limit)
         form.addRow("업데이트", self.check_updates)
+        form.addRow("화면 테마", self.theme)
         form.addRow("화면 보여 주기", self.screen)
         form.addRow("웹 페이지 읽기", self.web)
 
@@ -1555,6 +1635,7 @@ class GeneralTab(QWidget):
         self.check_updates.toggled.connect(self._save)
         self.screen.activated.connect(self._save)
         self.web.activated.connect(self._save)
+        self.theme.activated.connect(self._save)
         for t in (self.quiet_start, self.quiet_end):
             t.editingFinished.connect(self._save)
         self.daily_limit.editingFinished.connect(self._save)
@@ -1583,6 +1664,7 @@ class GeneralTab(QWidget):
         self.check_updates.blockSignals(False)
         self.screen.setCurrentIndex(max(0, self.screen.findData(g.screen_permission)))
         self.web.setCurrentIndex(max(0, self.web.findData(g.web_permission)))
+        self.theme.setCurrentIndex(max(0, self.theme.findData(g.theme)))
         self._refresh_usage()
 
     def _refresh_usage(self) -> None:
@@ -1590,7 +1672,7 @@ class GeneralTab(QWidget):
         budget = self.settings.general.budget_usd
         if budget > 0:
             cost = self.usage.month_cost()
-            color = "#C0392B" if cost >= budget * 0.8 else "#2F5E5A"
+            color = "#C0392B" if cost >= budget * 0.8 else theme_accent()
             text += f"<br><span style='color:{color}'>예산 ${budget:.2f} 중 {cost / budget * 100:.0f}% 사용</span>"
         self.usage_label.setText(text)
 
@@ -1607,6 +1689,7 @@ class GeneralTab(QWidget):
         g.check_updates = self.check_updates.isChecked()
         g.screen_permission = self.screen.currentData() or "approve"
         g.web_permission = self.web.currentData() or "approve"
+        g.theme = self.theme.currentData() or "retro"
         if g.to_dict() == previous:
             return
         try:
@@ -1659,7 +1742,7 @@ class VoiceTab(QWidget):
         note = QLabel("뜻(한국어 자막)은 읽지 않고 말풍선으로만 보여 줘요. "
                       "Edge 음성을 써도 바깥으로 나가는 건 '웅나나!' 같은 말소리뿐이에요.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#7a8a89; font-size:11px")
+        note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         self.engine = QComboBox()
         for key, label in ENGINES.items():
@@ -1672,7 +1755,7 @@ class VoiceTab(QWidget):
         voice_row.addWidget(self.refresh_voices)
         self.voice_note = QLabel()
         self.voice_note.setWordWrap(True)
-        self.voice_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        self.voice_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         self.length = QComboBox()
         for key, label in LENGTHS.items():
@@ -1683,7 +1766,7 @@ class VoiceTab(QWidget):
         self.mute_fullscreen = QCheckBox("게임·영상 같은 전체 화면일 때는 소리 끄기")
         self.mute_dnd = QCheckBox("방해 금지일 때는 소리 끄기")
         alarm_note = QLabel("일정 알림(⏰)은 부탁하신 거라 이때도 소리를 내요.")
-        alarm_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        alarm_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         self.preview = QPushButton("미리 듣기")
         self.preview.clicked.connect(self.preview_requested)
@@ -1866,7 +1949,7 @@ class ListenTab(QWidget):
         note = QLabel("마이크 소리는 PC 안에서만 글자로 바꾸고 바로 버려요. 녹음 파일을 남기거나 밖으로 보내지 않아요. "
                       "이름으로 시작하는 말에만 반응해요.")
         note.setWordWrap(True)
-        note.setStyleSheet("color:#7a8a89; font-size:11px")
+        note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         self.wake = QLineEdit()
         self.wake.setToolTip("쉼표로 여러 개 (최대 5개). 두 글자 이상. 예: 방부, 집사")
@@ -1875,13 +1958,13 @@ class ListenTab(QWidget):
             self.model.addItem(f"{key} — {label}", key)
         model_note = QLabel("처음 켤 때 모델을 한 번 내려받아요 (인터넷 필요, data\\whisper_models에 저장).")
         model_note.setWordWrap(True)
-        model_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        model_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
 
         self.sensitivity = QSlider(Qt.Orientation.Horizontal)
         self.sensitivity.setRange(0, 100)
         self.sensitivity.setSingleStep(5)
         sens_note = QLabel("왼쪽: 시끄러운 곳(큰 소리만) · 오른쪽: 조용한 곳(작은 목소리도)")
-        sens_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        sens_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
         self.follow_up = QSpinBox()
         self.follow_up.setRange(3, 30)
         self.follow_up.setSuffix(" 초 동안 이름 없이 다음 말 듣기")
@@ -1895,7 +1978,7 @@ class ListenTab(QWidget):
         self.status.setWordWrap(True)
         self.heard = QLabel("—")
         self.heard.setWordWrap(True)
-        self.heard.setStyleSheet("color:#2F5E5A")
+        self.heard.setStyleSheet(f"color:{theme_accent()}; font-weight:700;")
 
         form = QFormLayout()
         form.addRow("", self.enabled)
@@ -1911,7 +1994,7 @@ class ListenTab(QWidget):
         meter_note = QLabel("말할 때 막대가 절반을 넘어야 말소리로 알아들어요. 안 넘으면 민감도를 오른쪽으로 올리거나 "
                             "Windows 소리 설정에서 마이크 입력 크기를 키워 주세요.")
         meter_note.setWordWrap(True)
-        meter_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        meter_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
         form.addRow("", meter_note)
         form.addRow("상태", self.status)
         form.addRow("방금 들은 말", self.heard)
@@ -2013,7 +2096,7 @@ class McpServerDialog(QDialog):
         env_note = QLabel("값은 Windows 자격 증명 관리자에 저장돼요. 이미 저장된 값은 'KEY='로 보이고, 비워 두면 그대로 둬요. "
                           "줄을 지우면 그 값도 지워요.")
         env_note.setWordWrap(True)
-        env_note.setStyleSheet("color:#7a8a89; font-size:11px")
+        env_note.setStyleSheet(f"color:{theme.current().quiet}; font-size:11px")
         self.permission = QComboBox()
         for key, label in PERMISSIONS.items():
             self.permission.addItem(label, key)
@@ -2099,7 +2182,7 @@ class McpTab(QWidget):
         self.list.itemDoubleClicked.connect(lambda _i: self._edit())
         self.detail = QLabel()
         self.detail.setWordWrap(True)
-        self.detail.setStyleSheet("color:#5b6b6a")
+        self.detail.setStyleSheet(f"color:{theme.current().quiet}")
         self.list.currentRowChanged.connect(lambda _r: self._show_detail())
 
         buttons = QHBoxLayout()

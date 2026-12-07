@@ -5,7 +5,7 @@
 ; - 제거하면 프로그램과 '자동 실행' 등록은 지우지만, 기억·설정 폴더는 남겨 둡니다.
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 
 [Setup]

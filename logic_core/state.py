@@ -123,7 +123,15 @@ class BangbooState:
         now = now or datetime.now()
         self.tick(now)
 
-        d_mood, d_energy, d_affinity = EVENT_EFFECTS[event]
+        self._apply(*EVENT_EFFECTS[event], now)
+
+    def apply_effect(self, d_mood: float, d_energy: float, d_affinity: float, now: datetime | None = None) -> None:
+        """간식·놀이처럼 정해진 이벤트 이름이 없는 변화 (play.py). 친밀도 보너스는 같게."""
+        now = now or datetime.now()
+        self.tick(now)
+        self._apply(d_mood, d_energy, d_affinity, now)
+
+    def _apply(self, d_mood: float, d_energy: float, d_affinity: float, now: datetime) -> None:
         # 친밀도가 높을수록 좋은 일에 더 기뻐하고, 꾸중에 덜 상처받는다
         bonus = 1 + self.affinity / 200   # 1.0 ~ 1.5배
         d_mood = d_mood * bonus if d_mood > 0 else d_mood / bonus

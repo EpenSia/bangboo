@@ -1,57 +1,40 @@
-"""화면 구석에 떠 있는 방부 캐릭터 창.
-
-- 테두리 없는 투명 창, 항상 위, 작업 표시줄에 안 나옴
-- 캐릭터를 끌어서 옮길 수 있음 (위치는 data/ui.json에 저장)
-- 캐릭터를 클릭하면 입력창이 열리고 닫힘
-- 우클릭하면 메뉴
-"""
+"""화면 구석에 떠 있는 방부 캐릭터 창 (젠존제 로프넷 커스텀 QPainter HUD 적용)."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QMovie, QPainter, QPixmap
+from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QMovie, QPainter, QPalette, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMenu, QVBoxLayout, QWidget
 
-from logic_core.logs import get_logger
+from desktop.arcade_widgets import BangbooHudDock, ChamferedBubble, ChamferedInputFrame
 from desktop.ui_logic import (
     InputHistory, UiPrefs, bubble_duration_ms, bubble_html, default_position, find_character_image, notice_html,
     valid_position,
 )
+from logic_core.logs import get_logger
 
 log = get_logger(__name__)
-WINDOW_SIZE = (280, 380)
-CHARACTER_SIZE = 150
-BUBBLE_AREA_HEIGHT = 180
-INPUT_AREA_HEIGHT = 36
-DRAG_THRESHOLD = 5   # 이만큼 이상 움직여야 '끌기', 아니면 '클릭'
+WINDOW_SIZE = (306, 424)
+CHARACTER_SIZE = 152
+BUBBLE_AREA_HEIGHT = 186
+INPUT_AREA_HEIGHT = 44
+DRAG_THRESHOLD = 5
 
 BADGE_STYLE = ("QLabel { background: #2F5E5A; color: #FFFDF5; border-radius: 9px; padding: 2px 7px; "
                "font-size: 12px; font-weight: bold; }")
-BUBBLE_STYLE = """
-QLabel {
-    background: #FFFDF5; border: 2px solid #2F5E5A; border-radius: 14px;
-    padding: 8px 10px; color: #1d2b2a; font-size: 13px;
-}"""
-INPUT_STYLE = """
-QLineEdit {
-    background: #FFFFFF; border: 2px solid #2F5E5A; border-radius: 12px;
-    padding: 4px 10px; font-size: 13px;
-}"""
 
 
 class HistoryLineEdit(QLineEdit):
-    """↑/↓로 예전에 보낸 말을 다시 불러오는 입력창 (PowerShell처럼)."""
+    """↑/↓로 예전에 보낸 말을 다시 불러오는 입력창."""
 
     def __init__(self, history: InputHistory):
         super().__init__()
         self.history = history
 
     def mousePressEvent(self, event) -> None:
-        # 테두리 없는 도구 창은 옮긴 뒤 Windows가 키보드 입력을 다른 창에 둔 채로 남길 때가 있음
-        # → 입력창을 누르면 확실히 이 창을 앞으로 가져오고 입력창에 커서를 둔다
         window = self.window()
         window.raise_()
         window.activateWindow()
@@ -61,7 +44,7 @@ class HistoryLineEdit(QLineEdit):
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Up:
             self.setText(self.history.previous(self.text()))
-            self.end(False)   # 커서를 맨 끝으로
+            self.end(False)
             return
         if event.key() == Qt.Key.Key_Down:
             self.setText(self.history.next(self.text()))
@@ -71,7 +54,6 @@ class HistoryLineEdit(QLineEdit):
 
 
 def load_pixmap(path: Path, size: int) -> QPixmap:
-    """정지 그림 불러오기. GIF는 첫 장면만 (트레이 아이콘, 미리보기용)."""
     if path.suffix.lower() == ".svg":
         pixmap = QPixmap(size, size)
         pixmap.fill(Qt.GlobalColor.transparent)
@@ -85,7 +67,6 @@ def load_pixmap(path: Path, size: int) -> QPixmap:
 
 
 def load_movie(path: Path, size: int) -> QMovie:
-    """GIF 애니메이션. 비율을 지키면서 size 안에 맞춘다."""
     movie = QMovie(str(path))
     movie.jumpToFrame(0)
     frame = movie.currentImage().size()
@@ -96,8 +77,8 @@ def load_movie(path: Path, size: int) -> QMovie:
 
 
 class CharacterWindow(QWidget):
-    message_sent = Signal(str)       # 주인이 입력창에 쓴 말
-    menu_requested = Signal(QPoint)  # 우클릭 위치
+    message_sent = Signal(str)
+    menu_requested = Signal(QPoint)
 
     def __init__(self, prefs_path: str | Path = "data/ui.json"):
         super().__init__()
@@ -114,57 +95,56 @@ class CharacterWindow(QWidget):
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        # 크기를 '고정'(최소=최대)하지 않는다: 배율이 다른 모니터(예: 4K 200% ↔ FHD 100%)로 옮기면
-        # Windows와 Qt가 크기를 두고 다투면서(setGeometry 경고) 투명 창이 다시 그려지지 않아
-        # 입력창에 글자가 안 보이는 문제가 있었음. 크기는 정해 두되 모니터가 바뀌면 다시 맞춘다.
         self.resize(*WINDOW_SIZE)
         self._screen_hooked = False
-        self._watch_focus = False      # 옮긴 직후 한동안 포커스 흐름을 로그에 남김 (진단용)
+        self._watch_focus = False
 
-        # 말풍선 (위쪽 고정 영역, 아래 정렬)
+        # 1) 커스텀 QPainter 대각선 말풍선 영역
         bubble_area = QWidget()
         bubble_area.setFixedHeight(BUBBLE_AREA_HEIGHT)
         bubble_layout = QVBoxLayout(bubble_area)
         bubble_layout.setContentsMargins(0, 0, 0, 0)
         bubble_layout.addStretch()
-        self.bubble = QLabel()
-        self.bubble.setWordWrap(True)
-        self.bubble.setTextFormat(Qt.TextFormat.RichText)
-        self.bubble.setStyleSheet(BUBBLE_STYLE)
-        self.bubble.setMaximumWidth(WINDOW_SIZE[0])
+        self.bubble = ChamferedBubble()
+        self.bubble.setMaximumWidth(WINDOW_SIZE[0] - 12)
         self.bubble.hide()
         bubble_layout.addWidget(self.bubble)
 
-        # 캐릭터
+        # 2) 캐릭터 + 좌상단 상태 배지
         self.character = QLabel()
         self.character.setFixedSize(CHARACTER_SIZE, CHARACTER_SIZE)
         self.character.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.character.setCursor(Qt.CursorShape.PointingHandCursor)
         self.character.setToolTip("클릭: 말 걸기 / 끌기: 옮기기 / 우클릭: 메뉴")
-        # 집중 모드 남은 시간 ('🍅 24:59') — 캐릭터 위에 겹쳐 그림 (배치에 영향 없음)
+
         self.badge = QLabel(self.character)
         self.badge.setStyleSheet(BADGE_STYLE)
         self.badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.badge.hide()
 
-        # 입력창 (아래 고정 영역)
+        # 3) 캐릭터 발밑 전술 HUD 바
+        self.hud_dock = BangbooHudDock()
+        self.hud_dock.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+        # 4) 대각선 컷팅 터미널 입력창 영역
         input_area = QWidget()
         input_area.setFixedHeight(INPUT_AREA_HEIGHT)
         input_layout = QVBoxLayout(input_area)
-        input_layout.setContentsMargins(0, 0, 0, 0)
+        input_layout.setContentsMargins(2, 0, 2, 2)
         self.history = InputHistory()
         self.input = HistoryLineEdit(self.history)
-        self.input.setPlaceholderText("말 걸기… (↑↓ 이전 입력, Esc 닫기)")
-        self.input.setStyleSheet(INPUT_STYLE)
+        self.input.setPlaceholderText("명령 입력… (↑↓ 기록, Esc 닫기)")
         self.input.returnPressed.connect(self._send)
-        self.input.hide()
-        input_layout.addWidget(self.input)
+        self.input_frame = ChamferedInputFrame(self.input)
+        self.input_frame.hide()
+        input_layout.addWidget(self.input_frame)
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
+        layout.setContentsMargins(6, 6, 6, 8)
+        layout.setSpacing(2)
         layout.addWidget(bubble_area)
         layout.addWidget(self.character, alignment=Qt.AlignmentFlag.AlignHCenter)
+        layout.addWidget(self.hud_dock, alignment=Qt.AlignmentFlag.AlignHCenter)
         layout.addWidget(input_area)
 
         self.hide_timer = QTimer(self)
@@ -177,6 +157,10 @@ class CharacterWindow(QWidget):
     # ── 표정 ──────────────────────────────────────────────
     def set_emotion(self, emotion: str) -> None:
         self._emotion = emotion
+        self._set_emotion_image(emotion)
+        self.hud_dock.set_emotion(emotion)
+
+    def _set_emotion_image(self, emotion: str) -> None:
         path = find_character_image(emotion)
         if path is None:
             self._stop_movie()
@@ -195,20 +179,18 @@ class CharacterWindow(QWidget):
         self.character.setPixmap(self._pixmaps[key])
 
     def reload_appearance(self) -> None:
-        """설정 창에서 그림을 바꾼 뒤 호출: 캐시를 비우고 지금 표정을 다시 그림."""
         self._pixmaps.clear()
         self.set_emotion(self._emotion)
 
     def _stop_movie(self) -> None:
         if self._movie is not None:
             self._movie.stop()
-            self.character.clear()          # 라벨에서 애니메이션 떼어 내기
+            self.character.clear()
             self._movie.deleteLater()
             self._movie = None
 
-    # ── 말풍선 ────────────────────────────────────────────
+    # ── 말풍선 & 테마 ─────────────────────────────────────
     def set_badge(self, text: str) -> None:
-        """캐릭터 왼쪽 위의 작은 표시. 빈 글이면 숨김."""
         if not text:
             if self.badge.isVisible():
                 self.badge.hide()
@@ -217,9 +199,54 @@ class CharacterWindow(QWidget):
             self.badge.setText(text)
             self.badge.adjustSize()
         if not self.badge.isVisible():
-            self.badge.move(0, 0)
+            self.badge.move(2, 2)
             self.badge.show()
             self.badge.raise_()
+
+    def apply_theme(self, t, scanlines: str = "") -> None:
+        self._theme = t
+        is_retro = t.id == "retro"
+        self.bubble.set_retro(is_retro, t.shadow)
+        self.input_frame.set_retro(is_retro)
+        self.badge.setStyleSheet(t.badge)
+        self.hud_dock.setVisible(t.mood_chip)
+
+        pal = self.input.palette()
+        pal.setColor(QPalette.ColorRole.PlaceholderText, QColor("#7E8490" if is_retro else "#8A8F98"))
+        self.input.setPalette(pal)
+
+        self._set_float(t.float_idle)
+        if self.bubble.isVisible():
+            self.bubble.hide()
+
+    def _set_float(self, on: bool) -> None:
+        anim = getattr(self.character, "_float", None)
+        if anim is not None:
+            anim.stop()
+            self.character._float = None
+            if getattr(self.character, "_float_base", None) is not None:
+                self.character.move(self.character._float_base)
+        if not on:
+            return
+        QTimer.singleShot(300, self._start_float)
+
+    def _start_float(self) -> None:
+        if getattr(self.character, "_float", None) is not None or not getattr(self, "_theme", None) \
+                or not self._theme.float_idle or not self.isVisible():
+            return
+        base = self.character.pos()
+        if base.x() <= 0 and base.y() <= 0:
+            return
+        anim = QPropertyAnimation(self.character, b"pos", self)
+        anim.setDuration(2200)
+        anim.setKeyValueAt(0.0, base)
+        anim.setKeyValueAt(0.5, base - QPoint(0, 6))
+        anim.setKeyValueAt(1.0, base)
+        anim.setEasingCurve(QEasingCurve.Type.InOutSine)
+        anim.setLoopCount(-1)
+        self.character._float = anim
+        self.character._float_base = base
+        anim.start()
 
     def say(self, speech: str, subtitle: str, emotion: str | None = None) -> None:
         if emotion:
@@ -244,14 +271,13 @@ class CharacterWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
-        self.input.show()
+        self.input_frame.show()
         self.input.setFocus()
-        # 창이 막 앞으로 오는 중이면 첫 setFocus가 무시될 수 있어서 한 번 더
-        QTimer.singleShot(50, lambda: self.input.isVisible() and self.input.setFocus())
+        QTimer.singleShot(50, lambda: self.input_frame.isVisible() and self.input.setFocus())
 
     def toggle_input(self) -> None:
-        if self.input.isVisible():
-            self.input.hide()
+        if self.input_frame.isVisible():
+            self.input_frame.hide()
         else:
             self.open_input()
 
@@ -271,7 +297,7 @@ class CharacterWindow(QWidget):
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.input.hide()
+            self.input_frame.hide()
         else:
             super().keyPressEvent(event)
 
@@ -305,15 +331,12 @@ class CharacterWindow(QWidget):
             return super().mouseReleaseEvent(event)
         if self._dragging:
             self._save_position()
-            self.resize(*WINDOW_SIZE)         # 끌다가 모니터 경계에서 크기가 틀어졌으면 되돌림
+            self.resize(*WINDOW_SIZE)
             self.update()
             self._watch_focus = True
-            log.info("방부를 옮김 (창 활성: %s, 입력창 보임: %s, 켜짐: %s)",
-                     self.isActiveWindow(), self.input.isVisible(), self.input.isEnabled())
-            # 옮긴 뒤에도 바로 입력할 수 있게 (모니터를 넘어가면 Windows가 키보드 입력을 놓칠 때가 있음)
             self.raise_()
             self.activateWindow()
-            if self.input.isVisible() and self.input.isEnabled():
+            if self.input_frame.isVisible() and self.input.isEnabled():
                 self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
         else:
             self.toggle_input()
@@ -335,10 +358,11 @@ class CharacterWindow(QWidget):
         super().showEvent(event)
         if not self._screen_hooked and self.windowHandle() is not None:
             self.windowHandle().screenChanged.connect(self._on_screen_changed)
-            # 진단: 옮긴 뒤 입력이 안 될 때 키보드가 어디로 가는지 (입력 내용은 남기지 않음)
             QApplication.instance().focusChanged.connect(self._on_focus_changed)
             self.input.textEdited.connect(self._on_typed)
             self._screen_hooked = True
+        if getattr(self, "_theme", None) and self._theme.float_idle:
+            QTimer.singleShot(300, self._start_float)
 
     def _on_focus_changed(self, old, new) -> None:
         if self._watch_focus and (old is self.input or new is self.input):
@@ -347,23 +371,19 @@ class CharacterWindow(QWidget):
 
     def _on_typed(self, text: str) -> None:
         if self._watch_focus:
-            log.info("옮긴 뒤 입력창이 글자를 받음 (%d글자)", len(text))
             self._watch_focus = False
 
     def _on_screen_changed(self, screen) -> None:
-        """다른 배율의 모니터로 넘어가면 크기를 다시 맞추고 전부 다시 그린다."""
-        log.info("화면 이동: %s (배율 %.2f)", screen.name() if screen else "?", screen.devicePixelRatio() if screen else 0)
         self.resize(*WINDOW_SIZE)
         self.update()
-        self.input.update()
-        if self.input.isVisible() and self.input.isEnabled():
+        self.input_frame.update()
+        if self.input_frame.isVisible() and self.input.isEnabled():
             self.input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def _save_position(self) -> None:
         UiPrefs(x=self.x(), y=self.y()).save(self.prefs_path)
 
     def build_menu(self, actions: list[tuple[str, callable]], parent: QMenu | None = None) -> QMenu:
-        """actions: (이름, 실행할 것). 실행할 것 자리에 목록을 넣으면 하위 메뉴."""
         menu = parent if parent is not None else QMenu(self)
         for label, handler in actions:
             if label == "-":

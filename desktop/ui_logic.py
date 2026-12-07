@@ -14,6 +14,7 @@ import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from desktop import theme
 from logic_core.paths import resource
 
 ASSET_DIR = resource("assets", "character")   # 기본 그림 (.exe에서는 묶인 리소스 폴더)
@@ -45,16 +46,27 @@ def bubble_duration_ms(text: str, minimum: int = 4000, maximum: int = 15000) -> 
 
 
 def bubble_html(speech: str, subtitle: str) -> str:
-    """'웅나나!'는 굵게, 뜻은 그 아래 회색으로. 말소리가 없으면(사람처럼 말하기) 뜻만 보통 글씨로."""
-    t = html.escape(subtitle).replace("\n", "<br>")
+    from desktop import theme
+    t = theme.current()
+    sub = html.escape(subtitle).replace("\n", "<br>")   # 여러 줄 뜻이 한 줄로 뭉치지 않게
     if not speech:
-        return t
-    return f"<b>{html.escape(speech)}</b><br><span style='color:#5b6b6a'>{t}</span>"
+        return sub
+    sp = html.escape(speech)
+    if t.id == "retro":
+        return (
+            f"<p style='{t.speech_tag} margin:0 0 7px 0; line-height:115%;'>{sp}</p>"
+            f"<p style='margin:0; color:{t.bubble_sub}; font-weight:600; line-height:110%;'>{sub}</p>"
+        )
+    return f"<b>{sp}</b><br><span style='color:{t.bubble_sub}'>{sub}</span>"
 
 
 def notice_html(text: str) -> str:
+    th = theme.current()
     body = html.escape(text).replace("\n", "<br>")
-    return f"<span style='color:#2F5E5A'>🔔 {body}</span>"
+    if th.notice_mark_color:
+        return (f"<span style='color:{th.notice_mark_color}; font-weight:900'>{th.notice_mark}</span> "
+                f"<span style='color:{th.notice_text}'>{body}</span>")
+    return f"<span style='color:{th.notice_text}'>{th.notice_mark} {body}</span>"
 
 
 def needs_dialog(text: str, max_lines: int = 5, max_chars: int = 160) -> bool:
@@ -224,6 +236,31 @@ def voice_toggle(text: str) -> bool | None:
     if not m:
         return None
     return m.group(1) in ("켜", "켤")
+
+
+# 놀아주기·간식: 말로만 처리하지 않고 놀이 창을 엶 (LLM을 거치지 않아 비용 없음)
+PLAY_COMMANDS = {"/play": "가위바위보", "/놀자": "가위바위보", "/game": "가위바위보", "/snack": "간식", "/간식": "간식"}
+_PLAY_PATTERNS = [
+    ("간식", re.compile(r"(?:간식|쿠키|우유|케이크|별사탕|사탕)\s*(?:을|를|이|하나|좀)?\s*(?:줄게|줄까|먹을래|먹자|먹어|먹을\s*래|사\s*줄게)")),
+    ("가위바위보", re.compile(r"가위\s*바위\s*보")),
+    ("반응속도", re.compile(r"반응\s*속도")),
+    ("숫자 맞히기", re.compile(r"(?:업\s*다운|숫자\s*맞히기|숫자\s*맞추기)")),
+    ("가위바위보", re.compile(r"(?:놀아\s*줄게|놀아\s*줘|놀자|게임\s*(?:하자|할래|할까|해\s*줘)|미니\s*게임)")),
+]
+
+
+def wants_play(text: str) -> str | None:
+    """'/play', '놀자', '간식 줄게', '가위바위보 하자' → 놀이 창의 탭 이름. 아니면 None."""
+    t = text.strip()
+    if not t:
+        return None
+    first = t.split()[0].lower()
+    if first in PLAY_COMMANDS:
+        return PLAY_COMMANDS[first]
+    for tab, pattern in _PLAY_PATTERNS:
+        if pattern.search(t):
+            return tab
+    return None
 
 
 QUIT_COMMANDS = {"/quit", "/exit", "/종료"}
