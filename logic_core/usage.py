@@ -33,6 +33,9 @@ MODEL_CHOICES = [
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
 
+WEB_SEARCH_PRICE = 10 / 1000     # Claude 웹 검색: 1,000번에 $10 (토큰 요금은 따로)
+
+
 @dataclass
 class Usage:
     input: int = 0
@@ -40,6 +43,7 @@ class Usage:
     cache_write: int = 0
     cache_read: int = 0
     calls: int = 0
+    web_searches: int = 0          # Claude 웹 검색 횟수 (1,000번에 $10)
 
     def add(self, other: "Usage") -> None:
         self.input += other.input
@@ -47,6 +51,7 @@ class Usage:
         self.cache_write += other.cache_write
         self.cache_read += other.cache_read
         self.calls += other.calls
+        self.web_searches += other.web_searches
 
     def cost(self, model: str) -> float | None:
         price = PRICES.get(model)
@@ -54,15 +59,17 @@ class Usage:
             return None
         p_in, p_out, p_read = price
         return (self.input * p_in + self.output * p_out + self.cache_write * p_in * CACHE_WRITE_MULTIPLIER
-                + self.cache_read * p_read) / 1_000_000
+                + self.cache_read * p_read) / 1_000_000 + self.web_searches * WEB_SEARCH_PRICE
 
 
 def usage_from_response(u) -> Usage:
     """anthropic 응답의 usage 객체 → Usage. 없는 값은 0."""
     def get(name):
         return int(getattr(u, name, 0) or 0)
+    server = getattr(u, "server_tool_use", None)
+    searches = int(getattr(server, "web_search_requests", 0) or 0) if server is not None else 0
     return Usage(get("input_tokens"), get("output_tokens"), get("cache_creation_input_tokens"),
-                 get("cache_read_input_tokens"), 1)
+                 get("cache_read_input_tokens"), 1, searches)
 
 
 def month_key(now: datetime | None = None) -> str:
@@ -96,7 +103,11 @@ class UsageTracker:
             return "이번 달에는 아직 API를 쓰지 않았어요."
         calls = sum(u.calls for u in usages.values())
         tokens = sum(u.input + u.output + u.cache_write + u.cache_read for u in usages.values())
-        text = f"이번 달 {calls:,}번 호출, {tokens:,} 토큰, 예상 비용 약 ${self.month_cost(key):.2f}"
+        searches = sum(u.web_searches for u in usages.values())
+        text = f"이번 달 {calls:,}번 호출, {tokens:,} 토큰"
+        if searches:
+            text += f", 웹 검색 {searches:,}번"
+        text += f", 예상 비용 약 ${self.month_cost(key):.2f}"
         unknown = [m for m in usages if m not in PRICES]
         if unknown:
             text += f" (가격을 모르는 모델 제외: {', '.join(unknown)})"

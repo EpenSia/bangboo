@@ -373,3 +373,33 @@ class InputHistory:
             self.path.write_text(json.dumps(self.items, ensure_ascii=False), encoding="utf-8")
         except OSError:
             pass   # 기록 저장 실패는 대화에 영향 없음
+
+
+def sources_line(sources: list[dict], limit: int = 3) -> str:
+    """말풍선 아래 출처 한 줄: '출처: a.com · b.co.kr (+2)'. 전체 주소는 대화 기록에."""
+    from urllib.parse import urlsplit
+    domains: list[str] = []
+    for s in sources:
+        host = (urlsplit(s.get("url", "")).hostname or "").removeprefix("www.")
+        if host and host not in domains:
+            domains.append(host)
+    if not domains:
+        return ""
+    more = f" (+{len(domains) - limit})" if len(domains) > limit else ""
+    return "출처: " + " · ".join(domains[:limit]) + more
+
+
+BUBBLE_MAX_CHARS = 100   # 말풍선에 안내 한 줄까지 넉넉히 들어가는 정도 (넘치면 아래가 잘려 보임)
+
+
+def fit_bubble(text: str, limit: int = BUBBLE_MAX_CHARS, has_sources: bool = False) -> str:
+    """긴 대답은 문장 끝에서 끊고 안내 한 줄을 붙인다 (전체 글과 출처는 대화 기록에 그대로 남음)."""
+    text = text.strip()
+    if len(text) <= limit:
+        return text
+    head = text[:limit]
+    cut = max(head.rfind(m) for m in (". ", "요. ", "다. ", "! ", "? ", "\n"))
+    if cut >= limit // 2:
+        head = head[:cut + 1]
+    hint = "(전체·출처는 대화 기록에서 볼 수 있어요)" if has_sources else "(전체는 대화 기록에서 볼 수 있어요)"
+    return head.rstrip() + " …\n" + hint

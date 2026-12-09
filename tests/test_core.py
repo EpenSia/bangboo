@@ -243,3 +243,28 @@ def test_tool_rounds_are_limited(tmp_path):
     assert len(llm.calls) == MAX_TOOL_ROUNDS + 1
     assert llm.calls[-1]["allow_tools"] is False
     assert all(c["allow_tools"] for c in llm.calls[:-1])
+
+
+# ── 형식이 틀리거나 잘린 답 ──
+def test_truncated_json_keeps_the_subtitle():
+    cut = '{"subtitle": "회사 규모는 약 50명이에요.", "emotion": "happy", "remember": [{"type'
+    data = parse_llm_output(cut)
+    assert data["subtitle"] == "회사 규모는 약 50명이에요." and data["emotion"] == "happy"
+
+
+def test_bad_format_is_asked_again_once(tmp_path):
+    llm = FakeLLM("주식회사 예시는 직원 50명 규모의 회사예요.", answer("직원 약 50명 규모예요."))
+    core = LogicCore(llm, data_dir=tmp_path)
+    reply = core.talk("예시 회사 알려줘", now=NOW)
+    assert reply.subtitle == "직원 약 50명 규모예요."
+    assert len(llm.calls) == 2 and llm.calls[1]["allow_tools"] is False
+    assert "JSON 형식" in llm.calls[1]["messages"][-1]["content"]
+
+
+def test_failed_answer_is_not_repeated_from_memory(tmp_path):
+    llm = FakeLLM("엉뚱한 글", "또 엉뚱한 글")
+    core = LogicCore(llm, data_dir=tmp_path)
+    reply = core.talk("뭐라고?", now=NOW)
+    assert reply.subtitle == "어... 잘 못 알아들었어요."
+    last = core.memory.short.to_messages()[-1]["content"]
+    assert "잘 못 알아들었어요" not in last and "제대로 답하지 못했어요" in last

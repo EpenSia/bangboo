@@ -31,6 +31,8 @@ from desktop.ui_logic import (
     TAB_LISTEN, TAB_MCP, TAB_SECURITY, TAB_VOICE, TAB_WEB,
     find_character_image,
     needs_dialog,
+    sources_line,
+    fit_bubble,
     settings_target,
     voice_toggle,
 )
@@ -326,7 +328,8 @@ class BangbooApp(QObject):
             return MissingKeyLLM()
         g = self.settings.general
         return AnthropicLLM(api_key=key, model=g.model_chat or None, doc_model=g.model_docs or None,
-                            on_usage=self.usage.record)   # 호출마다 사용량을 쌓음 (예산 알림용)
+                            on_usage=self.usage.record,   # 호출마다 사용량을 쌓음 (예산 알림용)
+                            web_search=lambda: self.settings.general.web_search)   # 설정을 바꾸면 다음 대답부터
 
     @Slot()
     def _register_screen_tool(self) -> None:
@@ -743,12 +746,17 @@ class BangbooApp(QObject):
         if reply.tools_used:
             self.chatlog.add("tool", summarize_tools(reply.tools_used).strip())
         self.chatlog.add("bangboo", reply.subtitle)
+        if reply.sources:      # 웹 검색 출처는 원래 페이지 주소와 함께 보여 줌
+            self.chatlog.add("tool", "출처:\n" + "\n".join(f"· {s['title']} — {s['url']}" for s in reply.sources[:6]))
         if reply.remembered:
             self.chatlog.add("tool", "기억함: " + " / ".join(
                 f"{r.get('key')}: {r.get('value')}" if r.get("type") == "fact" else str(r.get("text"))
                 for r in reply.remembered))
             self._refresh_memory_tab()
-        subtitle = reply.subtitle
+        # 말풍선엔 앞부분만, 대화 기록엔 전체. 잘렸으면 출처도 대화 기록에서 (말풍선 높이가 한정돼 있어서)
+        subtitle = fit_bubble(reply.subtitle, has_sources=bool(reply.sources))
+        if reply.sources and subtitle == reply.subtitle.strip():
+            subtitle += "\n" + sources_line(reply.sources)
         if self.debug and reply.tools_used:
             subtitle += "\n" + summarize_tools(reply.tools_used).strip()
         try:

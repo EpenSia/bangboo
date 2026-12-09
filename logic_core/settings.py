@@ -39,6 +39,7 @@ class GeneralSettings:
     screen_permission: str = "approve"   # 화면 설명: approve(찍을 때마다 허락) / notify(알리고 바로)
     web_permission: str = "approve"      # 웹 페이지 읽기(링크 요약): approve / notify
     theme: str = "retro"                 # 화면 테마: retro(브라운관·카세트) / classic(처음 디자인)
+    web_search: bool = True              # 인터넷 검색 (Claude 웹 검색: 1,000번에 $10, 대답 한 번에 최대 3번)
 
     @classmethod
     def from_dict(cls, data: dict | None) -> GeneralSettings:
@@ -63,6 +64,7 @@ class GeneralSettings:
             web_permission=data.get("web_permission") if data.get("web_permission") in ("approve", "notify")
             else "approve",
             theme=data.get("theme") if data.get("theme") in ("retro", "classic") else "retro",
+            web_search=bool(data.get("web_search", True)),
         )
 
     def to_dict(self) -> dict:

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -45,7 +46,11 @@ TOOL_RULES = """도구 사용 규칙:
 - 기억: [관련된 지난 일]에는 지금 말과 관련 있어 보이는 일 몇 개만 보인다. 저장된 기억은 더 있을 수 있다.
   주인이 기억을 묻거나('내 생일 알아?', '뭐 기억해?'), 잊어 달라고 하거나, 예전에 말한 것을 언급하면 search_memory로 먼저 찾아본다.
   찾아보지 않고 '그런 기억은 없다'고 단정하지 않는다. 기억에 있는 내용을 '지어낸 것'이라고 말하지 않는다.
-- 잊어 달라는 말에는 먼저 판단하지 말고 forget_memory를 쓴다 (지울 것이 없으면 도구가 알려 준다)."""
+- 잊어 달라는 말에는 먼저 판단하지 말고 forget_memory를 쓴다 (지울 것이 없으면 도구가 알려 준다).
+- 인터넷 정보: 회사·사람·뉴스·가격·최근 일처럼 바깥 세상 정보를 물으면, web_search 도구가 있을 때 그것으로 찾아서 답한다.
+  search_web(브라우저로 검색 화면 띄우기)은 주인이 검색 결과 화면을 직접 보고 싶어 할 때만 쓴다.
+  문서 검색은 주인의 파일·자료에 대한 질문일 때만 쓴다. 검색 결과에 없는 숫자는 지어내지 않고 '확인되지 않는다'고 말한다.
+  검색해서 알려 줄 때는 subtitle에 핵심만 4문장 이내로 정리한다 (출처는 화면에 따로 표시된다)."""
 
 OUTPUT_RULES = f"""도구 사용이 모두 끝난 뒤 마지막 답은 반드시 아래 JSON 하나만 출력한다. 다른 글은 쓰지 않는다.
 {{
@@ -79,6 +84,9 @@ class LLMResponse:
     text: str                                   # 텍스트 부분 (마지막 답이면 JSON)
     tool_calls: list[ToolCall] = field(default_factory=list)
     content: list[dict] = field(default_factory=list)   # 대화 기록에 다시 넣을 원본 블록
+    stop_reason: str = ""                       # "max_tokens"면 답이 잘린 것
+    server_tools: list[dict] = field(default_factory=list)   # Claude 쪽에서 실행한 도구 (웹 검색 등)
+    sources: list[dict] = field(default_factory=list)        # 답에 인용한 출처 [{"title", "url"}]
 
 
 class LLM(Protocol):
@@ -103,14 +111,81 @@ def system_blocks(system: str) -> list[dict] | str:
     ]
 
 
+SOURCES_FALLBACK = 4             # 인용 표시가 없을 때 보여 줄 검색 결과 수
+WEB_SEARCH_MAX_USES = 3          # 한 번 대답할 때 웹 검색 최대 횟수 (1번 = $0.01)
+SEARCH_MAX_TOKENS = 2400         # 웹 검색을 켠 호출의 답 길이 한도
+
+
+def web_search_tool() -> dict:
+    """Claude 서버에서 실행되는 웹 검색 도구 (API 키 하나로 동작, 따로 가입할 것 없음)."""
+    return {"type": "web_search_20250305", "name": "web_search", "max_uses": WEB_SEARCH_MAX_USES,
+            "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"}}
+
+
+def _block_dict(block) -> dict:
+    dump = getattr(block, "model_dump", None)
+    return dump(exclude_none=True) if dump else dict(block)
+
+
+def parse_response(resp) -> LLMResponse:
+    """API 응답 → LLMResponse. 웹 검색 블록은 그대로 보관한다 (같은 대화에서 다시 보낼 때 필요)."""
+    texts, calls, content, server, sources, results = [], [], [], [], [], []
+    seen: set[str] = set()
+    found: list[str] = []
+    for block in resp.content:
+        kind = getattr(block, "type", "")
+        if kind == "text":
+            texts.append(block.text)
+            content.append(_block_dict(block))
+            for c in getattr(block, "citations", None) or []:
+                url = getattr(c, "url", "") or ""
+                if url and url not in seen:
+                    seen.add(url)
+                    sources.append({"title": getattr(c, "title", "") or url, "url": url})
+        elif kind == "tool_use":
+            calls.append(ToolCall(block.id, block.name, dict(block.input)))
+            content.append({"type": "tool_use", "id": block.id, "name": block.name, "input": block.input})
+        elif kind == "server_tool_use":
+            server.append({"name": block.name, "input": dict(getattr(block, "input", {}) or {}), "ok": True,
+                           "result": ""})
+            content.append(_block_dict(block))
+        elif kind == "web_search_tool_result":
+            body = getattr(block, "content", None)
+            if not isinstance(body, list) and server:          # 검색 실패 (요청 한도 등)
+                server[-1]["ok"] = False
+                server[-1]["result"] = str(getattr(body, "error_code", "") or "검색 실패")
+            else:
+                if server:
+                    server[-1]["result"] = f"결과 {len(body)}개"
+                for r in body:   # 인용 표시가 없을 때 대신 보여 줄 '참고한 검색 결과'
+                    url = getattr(r, "url", "") or ""
+                    if url and url not in found:
+                        found.append(url)
+                        results.append({"title": getattr(r, "title", "") or url, "url": url})
+            content.append(_block_dict(block))
+        else:
+            content.append(_block_dict(block))
+    # JSON으로 답하면 인용 표시가 안 붙는 경우가 많아서, 그때는 검색 결과 상위 몇 개를 출처로 보여 준다
+    return LLMResponse("".join(texts), calls, content, str(getattr(resp, "stop_reason", "") or ""), server,
+                       sources or results[:SOURCES_FALLBACK])
+
+
+def merge_responses(first: LLMResponse, more: LLMResponse) -> LLMResponse:
+    """pause_turn으로 이어 받은 답을 하나로 합친다."""
+    return LLMResponse(first.text + more.text, first.tool_calls + more.tool_calls, first.content + more.content,
+                       more.stop_reason, first.server_tools + more.server_tools,
+                       first.sources + [s for s in more.sources if s not in first.sources])
+
+
 class AnthropicLLM:
     """Anthropic API로 LLM을 호출한다.
 
     모델: 설정 창 '일반' 탭 → 없으면 BANGBOO_MODEL 환경변수 → 없으면 Sonnet 5.5
     on_usage: 호출할 때마다 (모델, Usage)를 넘겨 사용량을 쌓는다."""
 
-    def __init__(self, model: str | None = None, max_tokens: int = 800, api_key: str | None = None,
-                 doc_model: str | None = None, on_usage: Callable | None = None):
+    def __init__(self, model: str | None = None, max_tokens: int = 1200, api_key: str | None = None,
+                 doc_model: str | None = None, on_usage: Callable | None = None,
+                 web_search: Callable[[], bool] | None = None):
         from logic_core.imports import heavy_import
         with heavy_import():
             import anthropic  # 테스트에서는 필요 없도록 여기서 import
@@ -121,6 +196,8 @@ class AnthropicLLM:
         self.doc_model = doc_model or self.model
         self.max_tokens = max_tokens
         self.on_usage = on_usage
+        self.web_search = web_search or (lambda: False)
+        self._web_search_blocked = False   # 조직 설정에서 웹 검색이 꺼져 있으면 이번 실행 동안은 빼고 보냄
 
     def _record(self, model: str, resp) -> None:
         if self.on_usage and getattr(resp, "usage", None) is not None:
@@ -130,24 +207,40 @@ class AnthropicLLM:
                 pass   # 사용량 기록 실패가 대화를 막지 않게
 
     def chat(self, system, messages, tools, allow_tools=True) -> LLMResponse:
-        kwargs = {"model": self.model, "max_tokens": self.max_tokens, "system": system_blocks(system),
-                  "messages": messages}
+        tools = list(tools or [])
+        # 도구를 못 쓰게 하는 마지막 답에서도 선언은 남긴다 (대화에 검색 결과 블록이 있으면 필요, tool_choice=none으로 막힘)
+        use_search = not self._web_search_blocked and bool(self.web_search())
+        if use_search:
+            tools.append(web_search_tool())
+        try:
+            return self._chat(system, messages, tools, allow_tools)
+        except Exception as e:
+            # 조직 관리자가 Console에서 웹 검색을 꺼 두면 400 → 검색 없이 다시
+            if use_search and "web search" in str(e).lower() and "not enabled" in str(e).lower():
+                self._web_search_blocked = True
+                return self._chat(system, messages, [t for t in tools if t.get("name") != "web_search"], allow_tools)
+            raise
+
+    def _chat(self, system, messages, tools, allow_tools) -> LLMResponse:
+        searching = any(t.get("name") == "web_search" for t in tools)
+        kwargs = {"model": self.model, "system": system_blocks(system), "messages": messages,
+                  # 검색 결과를 인용하며 답하면 답이 길어져서 넉넉하게 (실제로 쓴 만큼만 요금)
+                  "max_tokens": max(self.max_tokens, SEARCH_MAX_TOKENS) if searching else self.max_tokens}
         if tools:
             kwargs["tools"] = tools
             if not allow_tools:   # 도구 횟수를 다 쓰면 반드시 말로 답하게 함
                 kwargs["tool_choice"] = {"type": "none"}
         resp = self.client.messages.create(**kwargs)
         self._record(self.model, resp)
-
-        texts, calls, content = [], [], []
-        for block in resp.content:
-            if block.type == "text":
-                texts.append(block.text)
-                content.append({"type": "text", "text": block.text})
-            elif block.type == "tool_use":
-                calls.append(ToolCall(block.id, block.name, dict(block.input)))
-                content.append({"type": "tool_use", "id": block.id, "name": block.name, "input": block.input})
-        return LLMResponse("".join(texts), calls, content)
+        out = parse_response(resp)
+        for _ in range(3):   # 검색이 길어지면 'pause_turn' → 받은 그대로 돌려보내 이어서 받음
+            if out.stop_reason != "pause_turn":
+                break
+            kwargs["messages"] = messages + [{"role": "assistant", "content": out.content}]
+            resp = self.client.messages.create(**kwargs)
+            self._record(self.model, resp)
+            out = merge_responses(out, parse_response(resp))
+        return out
 
     def write(self, system: str, prompt: str, max_tokens: int = 4000) -> str:
         """대화와 별개로 긴 글(문서)을 쓴다. 대화용 답변 길이 제한보다 길게 쓸 수 있다."""
@@ -169,20 +262,48 @@ class Reply:
     remembered: list[dict] = field(default_factory=list)
     tools_used: list[dict] = field(default_factory=list)   # [{"name", "input", "ok", "result"}]
     raw: str = ""               # LLM 마지막 원본 (디버깅용)
+    sources: list[dict] = field(default_factory=list)      # 웹 검색으로 인용한 출처 [{"title", "url"}]
 
 
 FALLBACK = {"subtitle": "어... 잘 못 알아들었어요.", "emotion": "confused", "user_event": "chat", "remember": []}
+REPAIR_PROMPT = ("[시스템] 방금 답이 정해진 JSON 형식이 아니었거나 길어서 잘렸어요. 같은 내용을 정해진 JSON 형식으로만 "
+                 "다시 써 주세요. subtitle은 핵심만 3~4문장 이내로 짧게.")
+_SUBTITLE_RE = re.compile(r'"subtitle"\s*:\s*"((?:[^"\\]|\\.)*)"', re.DOTALL)
+log = logging.getLogger(__name__)
+
+
+def is_fallback(data: dict) -> bool:
+    return data.get("subtitle") == FALLBACK["subtitle"] and data.get("emotion") == "confused"
+
+
+def _salvage_subtitle(text: str) -> str:
+    """JSON이 뒤에서 잘렸어도 subtitle 값이 온전히 있으면 꺼낸다."""
+    m = _SUBTITLE_RE.search(text)
+    if not m:
+        return ""
+    try:
+        return str(json.loads(f'"{m.group(1)}"')).strip()
+    except json.JSONDecodeError:
+        return ""
 
 
 def parse_llm_output(text: str) -> dict:
     """LLM 출력에서 JSON을 꺼내 검증한다. 실패하면 FALLBACK을 돌려준다."""
     match = re.search(r"\{.*\}", text, re.DOTALL)   # 앞뒤에 군더더기 글이 붙어도 JSON만 꺼냄
-    if not match:
-        return dict(FALLBACK)
-    try:
-        data = json.loads(match.group(0))
-    except json.JSONDecodeError:
-        return dict(FALLBACK)
+    data = None
+    if match:
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            data = None
+    if not isinstance(data, dict):
+        salvaged = _salvage_subtitle(text)      # 길어서 잘린 JSON → 말은 살린다
+        if not salvaged:
+            return dict(FALLBACK)
+        data = {"subtitle": salvaged}
+        emo = re.search(r'"emotion"\s*:\s*"(\w+)"', text)
+        if emo:
+            data["emotion"] = emo.group(1)
 
     subtitle = str(data.get("subtitle", "")).strip()
     if not subtitle:
@@ -228,6 +349,7 @@ class LogicCore:
         self.data_dir = Path(data_dir)
         self.tools = tools or ToolRegistry()
         self.approver = approver or (lambda _msg: False)   # 기본값: 승인 필요한 일은 하지 않음
+        self._sources: list[dict] = []   # 이번 대답에서 인용한 웹 출처
         self.notifier = notifier or (lambda _msg: None)
         self.profile = profile or CharacterProfile()   # 설정 창에서 바꾸면 다음 대화부터 반영
         self.state = BangbooState.load(self.data_dir / "state.json")
@@ -252,6 +374,8 @@ class LogicCore:
         for round_no in range(MAX_TOOL_ROUNDS + 1):
             allow = round_no < MAX_TOOL_ROUNDS
             resp = self.llm.chat(system, messages, schemas, allow_tools=allow)
+            used.extend(resp.server_tools)          # 웹 검색처럼 Claude 쪽에서 실행한 도구도 '한 일'에 남김
+            self._sources += [x for x in resp.sources if x not in self._sources]
             if not resp.tool_calls or not allow:
                 return resp, used
 
@@ -283,8 +407,24 @@ class LogicCore:
             messages = self.memory.short.to_messages() + [{"role": "user", "content": user_text}]
 
         # 3~4. LLM 호출(+도구) + 검증
+        self._sources: list[dict] = []
         resp, used = self._run_llm(system, messages)
         data = parse_llm_output(resp.text)
+        if is_fallback(data) and (resp.text.strip() or resp.stop_reason == "max_tokens"):
+            # 형식이 틀렸거나 잘림 → 같은 내용을 형식에 맞춰 한 번만 다시 받는다 (도구 없이)
+            log.warning("LLM 답 형식 오류 (stop=%s): %r", resp.stop_reason, resp.text[:500])
+            # 검색 결과 블록까지 그대로 돌려줘야 다시 쓸 때도 찾은 내용을 안다 (글만 주면 '검색 도구가 없다'고 함)
+            blocks = [b for b in resp.content if not (b.get("type") == "text" and not str(b.get("text", "")).strip())]
+            said = blocks or resp.text.strip() or "(잘림)"   # 빈 글 블록은 API가 거부해서 뺌
+            retry_msgs = messages + [{"role": "assistant", "content": said},
+                                     {"role": "user", "content": REPAIR_PROMPT}]
+            try:
+                again = self.llm.chat(system, retry_msgs, self.tools.schemas(), allow_tools=False)
+                fixed = parse_llm_output(again.text)
+                if not is_fallback(fixed):
+                    data, resp = fixed, again
+            except Exception as e:   # 다시 묻기 실패는 원래 실패와 똑같이 처리
+                log.warning("형식 다시 받기 실패: %s", e)
 
         # 5. 이벤트 반영: 주인 행동 + 일의 성공/실패
         self.state.apply_event(data["user_event"], now)
@@ -299,7 +439,9 @@ class LogicCore:
             # 단기 기억: 주인 말 + 방부 말의 '뜻' + 사용한 도구 요약
             # (도구 요약이 없으면 다음 턴의 LLM이 '도구 없이 지어낸 말'로 오해해서 같은 일을 다시 함)
             self.memory.short.add("user", user_text)
-            self.memory.short.add("assistant", summarize_tools(used) + data["subtitle"])
+            # 답을 못 만든 경우 '잘 못 알아들었어요'를 기억에 넣으면 다음 턴에도 그 말을 따라 해서 넣지 않음
+            said = "(앞 질문에 제대로 답하지 못했어요. 다시 물으면 새로 답해야 해요.)" if is_fallback(data) else data["subtitle"]
+            self.memory.short.add("assistant", summarize_tools(used) + said)
 
         self.save()
 
@@ -312,6 +454,7 @@ class LogicCore:
             remembered=remembered,
             tools_used=used,
             raw=resp.text,
+            sources=list(self._sources),
         )
 
     def _store_memories(self, items: list[dict], now: datetime) -> list[dict]:

@@ -1617,6 +1617,10 @@ class GeneralTab(QWidget):
         form.addRow("화면 테마", self.theme)
         form.addRow("화면 보여 주기", self.screen)
         form.addRow("웹 페이지 읽기", self.web)
+        self.web_search = QCheckBox("회사·뉴스 같은 정보를 인터넷에서 찾아 답하기 (Claude 웹 검색)")
+        self.web_search.setToolTip("검색 1번에 약 $0.01 (1,000번에 $10, 토큰 요금은 따로). 대답 한 번에 최대 3번까지 찾아요.\n"
+                                   "검색어는 Anthropic을 통해 검색 서비스로 전달돼요. 끄면 검색 화면을 띄워 주기만 해요.")
+        form.addRow("인터넷 검색", self.web_search)
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -1635,6 +1639,7 @@ class GeneralTab(QWidget):
         self.check_updates.toggled.connect(self._save)
         self.screen.activated.connect(self._save)
         self.web.activated.connect(self._save)
+        self.web_search.toggled.connect(self._save)
         self.theme.activated.connect(self._save)
         for t in (self.quiet_start, self.quiet_end):
             t.editingFinished.connect(self._save)
@@ -1664,6 +1669,7 @@ class GeneralTab(QWidget):
         self.check_updates.blockSignals(False)
         self.screen.setCurrentIndex(max(0, self.screen.findData(g.screen_permission)))
         self.web.setCurrentIndex(max(0, self.web.findData(g.web_permission)))
+        self.web_search.setChecked(g.web_search)
         self.theme.setCurrentIndex(max(0, self.theme.findData(g.theme)))
         self._refresh_usage()
 
@@ -1689,6 +1695,7 @@ class GeneralTab(QWidget):
         g.check_updates = self.check_updates.isChecked()
         g.screen_permission = self.screen.currentData() or "approve"
         g.web_permission = self.web.currentData() or "approve"
+        g.web_search = self.web_search.isChecked()
         g.theme = self.theme.currentData() or "retro"
         if g.to_dict() == previous:
             return

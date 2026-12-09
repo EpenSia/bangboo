@@ -102,7 +102,8 @@ def make_search_tool(opener: Opener) -> Tool:
     return Tool(
         name="search_web",
         description=(
-            "브라우저에서 검색 결과 페이지를 연다. 검색 결과 내용을 읽지는 못하고 화면에 띄워 주기만 한다. "
+            "브라우저에서 검색 결과 페이지를 화면에 띄운다 (내용은 읽지 못함). 주인이 검색 화면을 직접 보고 싶어 할 때만 쓴다. "
+            "정보를 찾아서 대답해야 하면 web_search 도구를 쓴다. "
             f"엔진: {engines}. 주인이 엔진을 말하지 않으면 naver."
         ),
         input_schema={
