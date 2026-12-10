@@ -231,7 +231,8 @@ class AnthropicLLM:
     def __init__(self, model: str | None = None, max_tokens: int = 1200, api_key: str | None = None,
                  doc_model: str | None = None, on_usage: Callable | None = None,
                  web_search: Callable[[], bool] | None = None,
-                 search_domains: Callable[[], list[str]] | None = None):
+                 search_domains: Callable[[], list[str]] | None = None,
+                 on_domains_blocked: Callable[[list[str]], None] | None = None):
         from logic_core.imports import heavy_import
         with heavy_import():
             import anthropic  # 테스트에서는 필요 없도록 여기서 import
@@ -244,6 +245,7 @@ class AnthropicLLM:
         self.on_usage = on_usage
         self.web_search = web_search or (lambda: False)
         self.search_domains = search_domains or (lambda: [])
+        self.on_domains_blocked = on_domains_blocked or (lambda _d: None)
         self._web_search_blocked = False   # 조직 설정에서 웹 검색이 꺼져 있으면 이번 실행 동안은 빼고 보냄
 
     def _record(self, model: str, resp) -> None:
@@ -257,15 +259,31 @@ class AnthropicLLM:
         tools = list(tools or [])
         # 도구를 못 쓰게 하는 마지막 답에서도 선언은 남긴다 (대화에 검색 결과 블록이 있으면 필요, tool_choice=none으로 막힘)
         use_search = not self._web_search_blocked and bool(self.web_search())
+        domains = list(self.search_domains()) if use_search else []
         if use_search:
-            tools.append(web_search_tool(self.search_domains()))
+            tools.append(web_search_tool(domains))
         try:
             return self._chat(system, messages, tools, allow_tools)
         except Exception as e:
+            msg = str(e)
+            others = [t for t in tools if t.get("name") != "web_search"]
             # 조직 관리자가 Console에서 웹 검색을 꺼 두면 400 → 검색 없이 다시
-            if use_search and "web search" in str(e).lower() and "not enabled" in str(e).lower():
+            if use_search and "web search" in msg.lower() and "not enabled" in msg.lower():
                 self._web_search_blocked = True
-                return self._chat(system, messages, [t for t in tools if t.get("name") != "web_search"], allow_tools)
+                return self._chat(system, messages, others, allow_tools)
+            # 네이버·다음처럼 AI 검색 접근을 막아 둔 사이트로 범위를 정하면 400 → 그 사이트를 빼고 다시
+            if domains and "domain" in msg.lower():
+                blocked = [d for d in domains if d in msg] or domains
+                self.on_domains_blocked(blocked)
+                remaining = [d for d in domains if d not in blocked]
+                notice = (f"\n[알림] 주인이 정한 사이트 중 {', '.join(blocked)}은(는) 사이트 정책상 AI 검색을 막아 두었어요. "
+                          f"주인에게 '{blocked[0]}은(는) AI 검색이 막혀 있어서 뺐어요'처럼 사이트 쪽 정책이라고 먼저 알려요 "
+                          "('읽을 수 없다', '못 한다'처럼 방부가 못 하는 것처럼 말하지 않아요). ")
+                if remaining:
+                    notice += f"검색은 {', '.join(remaining)} 안에서만 해요."
+                    return self._chat(system + notice, messages, others + [web_search_tool(remaining)], allow_tools)
+                notice += "검색하지 말고, 다른 사이트로 찾을지 브라우저에 검색 화면을 띄울지(search_web) 물어보세요."
+                return self._chat(system + notice, messages, others, allow_tools)
             raise
 
     def _chat(self, system, messages, tools, allow_tools) -> LLMResponse:

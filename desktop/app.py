@@ -338,7 +338,8 @@ class BangbooApp(QObject):
         return AnthropicLLM(api_key=key, model=g.model_chat or None, doc_model=g.model_docs or None,
                             on_usage=self.usage.record,   # 호출마다 사용량을 쌓음 (예산 알림용)
                             web_search=lambda: self.settings.general.web_search,   # 설정을 바꾸면 다음 대답부터
-                            search_domains=lambda: self.search_scope.domains)      # 주인이 정한 사이트로만
+                            search_domains=lambda: self.search_scope.domains,      # 주인이 정한 사이트로만
+                            on_domains_blocked=self.search_scope.mark_unreachable)  # AI 검색을 막은 사이트는 빼고
 
     @Slot()
     def _register_screen_tool(self) -> None:

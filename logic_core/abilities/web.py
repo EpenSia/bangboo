@@ -198,9 +198,15 @@ class SearchScope:
 
     def __init__(self):
         self.domains: list[str] = []
+        self.unreachable: set[str] = set()   # AI 검색 접근을 막아 둔 사이트 (켜 있는 동안 기억, 다시 시도 안 함)
 
     def reset(self) -> None:
         self.domains = []
+
+    def mark_unreachable(self, domains: list[str]) -> None:
+        """검색 API가 '이 사이트는 접근할 수 없다'고 거절한 도메인을 범위에서 빼고 기억한다."""
+        self.unreachable.update(domains)
+        self.domains = [d for d in self.domains if d not in self.unreachable]
 
 
 def scope_domain(url: str) -> str:
@@ -235,9 +241,19 @@ def make_limit_sites_tool(scope: SearchScope, confirm: Confirmer, enabled: Calla
                 domains.append(d)
         if not domains:
             return "확인된 사이트 주소가 없어요. 검색하지 말고 주인에게 사이트 주소를 물어보세요."
+        blocked = [d for d in domains if d in scope.unreachable]
+        domains = [d for d in domains if d not in scope.unreachable]
+        note = (f" 단, {', '.join(blocked)}은(는) 사이트 정책상 AI 검색을 막아 두어서 범위에서 뺐어요. "
+                f"주인에게는 '{blocked[0]}은(는) AI 검색이 막혀 있어서 뺐어요'처럼 사이트 쪽 정책이라고 알려요 "
+                "('읽을 수 없다', '못 한다'처럼 방부가 못 하는 것처럼 말하지 않아요).") if blocked else ""
+        if not domains:
+            return (f"{', '.join(blocked)}은(는) 사이트 정책상 AI 검색을 막아 둔 곳이에요. web_search를 쓰지 말고, "
+                    f"주인에게 '{blocked[0]}은(는) AI 검색이 막혀 있어서 그 안에서는 찾지 않았어요'처럼 사이트 쪽 정책이라고 알린 뒤, "
+                    "다른 사이트로 찾을지 브라우저에 검색 화면을 띄울지(search_web) 물어보세요. "
+                    "'읽을 수 없다', '못 한다'처럼 방부가 못 하는 것처럼 말하지 않아요.")
         scope.domains = domains
         return (f"검색 범위를 {', '.join(domains)}(으)로 정했어요. 이제 web_search로 찾으면 이 사이트 안에서만 찾아요. "
-                "이 범위는 이번 대답에만 적용돼요. 그 사이트에 정보가 없으면 없다고 말해요.")
+                "이 범위는 이번 대답에만 적용돼요. 그 사이트에 정보가 없으면 없다고 말해요." + note)
 
     return Tool(
         name="limit_search_sites",

@@ -270,3 +270,47 @@ def test_tool_round_resends_clean_history(tmp_path):
     reg.register(Tool("get_weather", "날씨", {"type": "object"}, lambda a: "맑음", "free"))
     LogicCore(LLM(), tools=reg, data_dir=tmp_path).talk("날씨")
     assert [b["type"] for b in calls[1][-2]["content"]] == ["tool_use"]
+
+
+# ── AI 검색 접근을 막은 사이트 (네이버·다음 등) ──
+def test_blocked_domain_is_dropped_and_retried():
+    err = Exception("400 invalid_request_error: The following domains are not accessible to our user agent: naver.com")
+    client = FakeClient(resp(CITED), fail_first=err)
+    llm, _ = make_llm(client)
+    scope = SearchScope()
+    scope.domains = ["naver.com", "daum.net"]
+    llm.search_domains = lambda: scope.domains
+    llm.on_domains_blocked = scope.mark_unreachable
+    out = llm.chat("sys", [], [])
+    assert out.text == "직원 30명 규모"
+    assert client.requests[1]["tools"][0]["allowed_domains"] == ["daum.net"]
+    assert "naver.com" in client.requests[1]["system"][-1]["text"] if isinstance(client.requests[1]["system"], list) \
+        else "naver.com" in client.requests[1]["system"]
+    assert scope.domains == ["daum.net"] and "naver.com" in scope.unreachable
+
+
+def test_all_blocked_retries_without_search_and_tells_model():
+    err = Exception("400: The following domains are not accessible: naver.com, daum.net")
+    client = FakeClient(resp(CITED), fail_first=err)
+    llm, _ = make_llm(client)
+    scope = SearchScope()
+    scope.domains = ["naver.com", "daum.net"]
+    llm.search_domains = lambda: scope.domains
+    llm.on_domains_blocked = scope.mark_unreachable
+    llm.chat("sys", [], [])
+    assert "tools" not in client.requests[1]
+    assert scope.domains == []
+
+
+def test_scope_tool_skips_known_unreachable_sites():
+    scope = SearchScope()
+    scope.unreachable = {"naver.com"}
+    reg = ToolRegistry()
+    reg.register(make_limit_sites_tool(scope, lambda p: [x["url"] for x in p], lambda: True))
+    r = reg.execute("limit_search_sites", {"sites": [{"name": "네이버", "url": "https://www.naver.com/"},
+                                                     {"name": "잡코리아", "url": "https://www.jobkorea.co.kr/"}]},
+                    lambda m: False, lambda m: None)
+    assert scope.domains == ["jobkorea.co.kr"] and "naver.com" in r.content
+    r = reg.execute("limit_search_sites", {"sites": [{"name": "네이버", "url": "https://www.naver.com/"}]},
+                    lambda m: False, lambda m: None)
+    assert "search_web" in r.content

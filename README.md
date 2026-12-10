@@ -392,7 +392,7 @@ API 키는 Windows 자격 증명 관리자에 있어서 옮길 필요가 없습�
 
 ```powershell
 # 폴더째 압축할 때
-Compress-Archive -Path dist\Bangboo -DestinationPath dist\Bangboo-0.4.0.zip -Force
+Compress-Archive -Path dist\Bangboo -DestinationPath dist\Bangboo-0.4.1.zip -Force
 ```
 - `Bangboo.exe` 하나만 보내면 실행되지 않습니다. 실행에 필요한 파일이 `_internal`에 들어 있습니다.
 - **API 키는 함께 가지 않습니다.** 키는 Windows 자격 증명 관리자에 있고, 빌드에는 `.env`와 `data\`(기억)가 들어가지 않습니다.
