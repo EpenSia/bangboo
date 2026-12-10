@@ -188,6 +188,82 @@ def make_open_url_tool(opener: Opener) -> Tool:
     )
 
 
+# ── 검색 범위 정하기 ("잡코리아, 사람인에서 찾아줘") ─────────
+MAX_SCOPE_SITES = 5
+Confirmer = Callable[[list[dict]], "list[str] | None"]
+
+
+class SearchScope:
+    """이번 대답에서 웹 검색을 할 사이트(도메인). 대답이 끝나면 비운다 (다음 질문엔 안 남음)."""
+
+    def __init__(self):
+        self.domains: list[str] = []
+
+    def reset(self) -> None:
+        self.domains = []
+
+
+def scope_domain(url: str) -> str:
+    """주소 → 검색 범위에 넣을 도메인 (www. 빼고). 문제가 있으면 ToolError."""
+    host = (urllib.parse.urlsplit(check_url(url)).hostname or "").lower()
+    return host.removeprefix("www.")
+
+
+def make_limit_sites_tool(scope: SearchScope, confirm: Confirmer, enabled: Callable[[], bool]) -> Tool:
+    def run(args: dict) -> str:
+        if not enabled():
+            raise ToolError("인터넷 검색이 꺼져 있어서 사이트를 정해도 찾을 수 없어요. (설정 > 일반 > 인터넷 검색)")
+        proposals = []
+        for site in (args.get("sites") or [])[:MAX_SCOPE_SITES]:
+            name, url = str(site.get("name", "")).strip(), str(site.get("url", "")).strip()
+            if url and "://" not in url:
+                url = "https://" + url
+            if name or url:
+                proposals.append({"name": name or url, "url": url})
+        if not proposals:
+            raise ToolError("어느 사이트인지 알려 주세요.")
+        confirmed = confirm(proposals)      # 주인이 확인하거나 주소를 고친다
+        if confirmed is None:
+            return "주인이 사이트 지정을 취소했어요. 검색하지 말고, 어떻게 찾을지 주인에게 물어보세요."
+        domains: list[str] = []
+        for url in confirmed:
+            try:
+                d = scope_domain(url)
+            except ToolError:
+                continue
+            if d and d not in domains:
+                domains.append(d)
+        if not domains:
+            return "확인된 사이트 주소가 없어요. 검색하지 말고 주인에게 사이트 주소를 물어보세요."
+        scope.domains = domains
+        return (f"검색 범위를 {', '.join(domains)}(으)로 정했어요. 이제 web_search로 찾으면 이 사이트 안에서만 찾아요. "
+                "이 범위는 이번 대답에만 적용돼요. 그 사이트에 정보가 없으면 없다고 말해요.")
+
+    return Tool(
+        name="limit_search_sites",
+        description=(
+            "주인이 특정 사이트(들)를 기준으로 찾아 달라고 할 때만, web_search 전에 쓴다. 예: '잡코리아, 사람인에서 삼성전자 찾아줘'. "
+            "사이트 이름과 공식 주소(https://...)를 넘기면 주인이 확인하거나 고친 뒤, 이번 대답의 검색이 그 사이트로 제한된다. "
+            "주소를 정확히 모르면 가장 그럴듯한 공식 주소를 넣는다 (주인이 고칠 수 있음). 사이트를 말하지 않았으면 쓰지 않는다."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "sites": {
+                    "type": "array", "maxItems": MAX_SCOPE_SITES,
+                    "items": {"type": "object", "properties": {
+                        "name": {"type": "string", "description": "사이트 이름 (예: 잡코리아)"},
+                        "url": {"type": "string", "description": "공식 주소 (예: https://www.jobkorea.co.kr/)"},
+                    }, "required": ["name", "url"]},
+                },
+            },
+            "required": ["sites"],
+        },
+        func=run,
+        permission="free",   # 확인 창은 도구 안에서 띄운다 (고칠 수 있는 확인 창)
+    )
+
+
 # ── 즐겨찾기 등록 검사 (설정 창 '웹·문서' 탭) ─────────────
 MAX_SITE_NAME_LEN = 20
 

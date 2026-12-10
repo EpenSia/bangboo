@@ -41,6 +41,7 @@ from desktop.chatlog_window import ChatLogWindow
 from desktop.effects import play_fx
 from desktop import theme
 from desktop.theme_apply import apply_theme
+from desktop.site_confirm import SiteConfirmDialog
 from desktop.play_window import TAB_RPS, TAB_SNACK, PlayWindow
 from desktop.hotkeys import HotkeyController
 from desktop.clipboard_bridge import ClipboardBridge, GuiCaller
@@ -50,6 +51,7 @@ from desktop.worker import ApprovalBridge, TalkWorker
 from logic_core.abilities.apps import make_launch_tool
 from logic_core.chat import build_tools, llm_writer, refresh_web_tools
 from logic_core.commands import handle_command, is_command
+from logic_core.abilities.web import SearchScope, make_limit_sites_tool
 from logic_core.core import AnthropicLLM, LogicCore, summarize_tools
 from logic_core.errors import describe_error
 from logic_core.keystore import KeyStore, resolve_api_key
@@ -221,11 +223,16 @@ class BangbooApp(QObject):
             QTimer.singleShot(5_000, self.mcp.sync_in_background)
         if self.settings.rag.enabled:
             self.indexer.start()
+        # 검색 사이트 제한: "잡코리아, 사람인에서 찾아줘" → 확인 창 → 이번 대답만 그 사이트로
+        self.search_scope = SearchScope()
+        tools.register(make_limit_sites_tool(self.search_scope, self.bridge.confirm_sites,
+                                             lambda: self.settings.general.web_search))
         self.core = LogicCore(
             self._make_llm(key), tools=tools,
             approver=self.bridge.approve, notifier=self.bridge.notify,
             profile=self.settings.character,
         )
+        self.core.search_scope = self.search_scope
 
         # ── 기억 관리: 설정 창 '기억' 탭, "그거 잊어줘" ──
         self.memory_editor = MemoryEditor(lambda: self.core.memory, self.core.data_dir / "memory")
@@ -244,6 +251,7 @@ class BangbooApp(QObject):
         self.worker_thread.start()
 
         self.bridge.ask.connect(self._ask_approval)
+        self.bridge.ask_sites.connect(self._ask_sites)
         self.bridge.notice.connect(self._notice)
         self.settings_requested.connect(self.open_settings)
 
@@ -329,7 +337,8 @@ class BangbooApp(QObject):
         g = self.settings.general
         return AnthropicLLM(api_key=key, model=g.model_chat or None, doc_model=g.model_docs or None,
                             on_usage=self.usage.record,   # 호출마다 사용량을 쌓음 (예산 알림용)
-                            web_search=lambda: self.settings.general.web_search)   # 설정을 바꾸면 다음 대답부터
+                            web_search=lambda: self.settings.general.web_search,   # 설정을 바꾸면 다음 대답부터
+                            search_domains=lambda: self.search_scope.domains)      # 주인이 정한 사이트로만
 
     @Slot()
     def _register_screen_tool(self) -> None:
@@ -772,7 +781,7 @@ class BangbooApp(QObject):
         self.foreground.release()
         log.info("대답 실패 (%.1f초)", time.monotonic() - self._busy_since)
         info = describe_error(message)   # 크레딧 부족, 키 만료, 한도 초과 등을 알아듣기 쉽게
-        log.warning("대화 오류: %s (%s)", info.kind, message.split(":", 1)[0])
+        log.warning("대화 오류: %s (%s)", info.kind, message[:800])   # 400 등은 원인이 메시지에 있어서 전체를 남김
         self._say(info.subtitle, info.emotion)
         if info.open_api_settings:
             self.open_settings(TAB_API)
@@ -840,6 +849,16 @@ class BangbooApp(QObject):
         ok = answer == QMessageBox.StandardButton.Yes
         self.chatlog.add("approval", f"{message}\n→ {'허락함' if ok else '허락하지 않음'}")
         self.bridge.answer(ok)
+
+    @Slot(object)
+    def _ask_sites(self, proposals) -> None:
+        urls = SiteConfirmDialog(proposals, self.window).urls()
+        proposed = ", ".join(f"{p.get('name')} {p.get('url')}" for p in proposals)
+        if urls is None:
+            self.chatlog.add("approval", f"검색할 사이트 확인: {proposed}\n→ 취소함")
+        else:
+            self.chatlog.add("approval", f"검색할 사이트 확인: {proposed}\n→ 이 사이트로 검색: {', '.join(urls)}")
+        self.bridge.answer_sites(urls)
 
     # ── 트레이 / 메뉴 ─────────────────────────────────────
     def _menu_actions(self):

@@ -37,11 +37,14 @@ class ApprovalBridge(QObject):
 
     ask = Signal(str)       # UI 스레드에서 질문 창을 띄우는 슬롯과 연결
     notice = Signal(str)    # 알림(notify 등급) 표시
+    ask_sites = Signal(object)   # 검색할 사이트 확인 창 (list[dict]) → answer_sites로 답
 
     def __init__(self):
         super().__init__()
         self._event = threading.Event()
         self._answer = False
+        self._sites_event = threading.Event()
+        self._sites: list[str] | None = None
 
     # ── 작업자 스레드에서 호출됨 ──
     def approve(self, message: str) -> bool:
@@ -54,7 +57,19 @@ class ApprovalBridge(QObject):
     def notify(self, message: str) -> None:
         self.notice.emit(message)
 
+    def confirm_sites(self, proposals: list[dict]) -> list[str] | None:
+        """'이 사이트들에서 찾을까요?' — 주인이 고친 주소 목록, 취소하면 None (2분 무응답도 취소)."""
+        self._sites_event.clear()
+        self._sites = None
+        self.ask_sites.emit(proposals)
+        self._sites_event.wait(timeout=120)
+        return self._sites
+
     # ── UI 스레드에서 호출됨 ──
     def answer(self, allowed: bool) -> None:
         self._answer = allowed
         self._event.set()
+
+    def answer_sites(self, urls: list[str] | None) -> None:
+        self._sites = urls
+        self._sites_event.set()

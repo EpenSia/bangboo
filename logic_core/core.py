@@ -50,7 +50,9 @@ TOOL_RULES = """도구 사용 규칙:
 - 인터넷 정보: 회사·사람·뉴스·가격·최근 일처럼 바깥 세상 정보를 물으면, web_search 도구가 있을 때 그것으로 찾아서 답한다.
   search_web(브라우저로 검색 화면 띄우기)은 주인이 검색 결과 화면을 직접 보고 싶어 할 때만 쓴다.
   문서 검색은 주인의 파일·자료에 대한 질문일 때만 쓴다. 검색 결과에 없는 숫자는 지어내지 않고 '확인되지 않는다'고 말한다.
-  검색해서 알려 줄 때는 subtitle에 핵심만 4문장 이내로 정리한다 (출처는 화면에 따로 표시된다)."""
+  검색해서 알려 줄 때는 subtitle에 핵심만 4문장 이내로 정리한다 (출처는 화면에 따로 표시된다).
+  주인이 '잡코리아, 사람인에서'처럼 사이트를 정해 찾아 달라고 하면 web_search 전에 limit_search_sites로 그 사이트를 넘긴다.
+  주인이 취소하면 검색하지 않고 물어본다. 사이트를 말하지 않은 질문에는 쓰지 않는다."""
 
 OUTPUT_RULES = f"""도구 사용이 모두 끝난 뒤 마지막 답은 반드시 아래 JSON 하나만 출력한다. 다른 글은 쓰지 않는다.
 {{
@@ -116,10 +118,14 @@ WEB_SEARCH_MAX_USES = 3          # 한 번 대답할 때 웹 검색 최대 횟�
 SEARCH_MAX_TOKENS = 2400         # 웹 검색을 켠 호출의 답 길이 한도
 
 
-def web_search_tool() -> dict:
-    """Claude 서버에서 실행되는 웹 검색 도구 (API 키 하나로 동작, 따로 가입할 것 없음)."""
-    return {"type": "web_search_20250305", "name": "web_search", "max_uses": WEB_SEARCH_MAX_USES,
+def web_search_tool(domains: list[str] | None = None) -> dict:
+    """Claude 서버에서 실행되는 웹 검색 도구 (API 키 하나로 동작, 따로 가입할 것 없음).
+    domains: 주인이 정한 사이트로만 찾게 할 때 (limit_search_sites)."""
+    tool = {"type": "web_search_20250305", "name": "web_search", "max_uses": WEB_SEARCH_MAX_USES,
             "user_location": {"type": "approximate", "country": "KR", "timezone": "Asia/Seoul"}}
+    if domains:
+        tool["allowed_domains"] = list(domains)
+    return tool
 
 
 def _block_dict(block) -> dict:
@@ -170,6 +176,45 @@ def parse_response(resp) -> LLMResponse:
                        sources or results[:SOURCES_FALLBACK])
 
 
+def _clean_search_results(body) -> list | dict:
+    if isinstance(body, list):
+        out = []
+        for r in body:
+            if isinstance(r, dict) and r.get("encrypted_content"):
+                item = {"type": "web_search_result", "url": r.get("url", ""), "title": r.get("title", ""),
+                        "encrypted_content": r["encrypted_content"]}
+                if r.get("page_age"):
+                    item["page_age"] = r["page_age"]
+                out.append(item)
+        return out
+    err = body if isinstance(body, dict) else {}
+    return {"type": "web_search_tool_result_error", "error_code": err.get("error_code", "unavailable")}
+
+
+def history_blocks(content: list[dict]) -> list[dict]:
+    """도구 차례가 끝나 답을 다시 보낼 때 API가 받는 필드만 남긴다.
+    - 받은 블록을 통째로 돌려보내면 응답에만 있는 필드(caller 등) 때문에 400이 날 수 있다
+    - 결과 없이 남은 검색 호출(사이트 확인 같은 우리 도구와 같은 차례에 나온 것)은 뺀다 → 다음 차례에 다시 검색
+      (사이트를 정한 뒤라 그 사이트 안에서 검색하게 됨)"""
+    answered = {b.get("tool_use_id") for b in content if b.get("type") == "web_search_tool_result"}
+    out: list[dict] = []
+    for b in content:
+        kind = b.get("type")
+        if kind == "text":
+            if str(b.get("text", "")).strip():
+                out.append({"type": "text", "text": b["text"]})     # 인용 표시는 기록에 필요 없음
+        elif kind == "tool_use":
+            out.append({"type": "tool_use", "id": b.get("id"), "name": b.get("name", ""), "input": b.get("input") or {}})
+        elif kind == "server_tool_use":
+            if b.get("id") in answered:
+                out.append({"type": "server_tool_use", "id": b["id"], "name": b.get("name", "web_search"),
+                            "input": b.get("input") or {}})
+        elif kind == "web_search_tool_result":
+            out.append({"type": "web_search_tool_result", "tool_use_id": b.get("tool_use_id"),
+                        "content": _clean_search_results(b.get("content"))})
+    return out
+
+
 def merge_responses(first: LLMResponse, more: LLMResponse) -> LLMResponse:
     """pause_turn으로 이어 받은 답을 하나로 합친다."""
     return LLMResponse(first.text + more.text, first.tool_calls + more.tool_calls, first.content + more.content,
@@ -185,7 +230,8 @@ class AnthropicLLM:
 
     def __init__(self, model: str | None = None, max_tokens: int = 1200, api_key: str | None = None,
                  doc_model: str | None = None, on_usage: Callable | None = None,
-                 web_search: Callable[[], bool] | None = None):
+                 web_search: Callable[[], bool] | None = None,
+                 search_domains: Callable[[], list[str]] | None = None):
         from logic_core.imports import heavy_import
         with heavy_import():
             import anthropic  # 테스트에서는 필요 없도록 여기서 import
@@ -197,6 +243,7 @@ class AnthropicLLM:
         self.max_tokens = max_tokens
         self.on_usage = on_usage
         self.web_search = web_search or (lambda: False)
+        self.search_domains = search_domains or (lambda: [])
         self._web_search_blocked = False   # 조직 설정에서 웹 검색이 꺼져 있으면 이번 실행 동안은 빼고 보냄
 
     def _record(self, model: str, resp) -> None:
@@ -211,7 +258,7 @@ class AnthropicLLM:
         # 도구를 못 쓰게 하는 마지막 답에서도 선언은 남긴다 (대화에 검색 결과 블록이 있으면 필요, tool_choice=none으로 막힘)
         use_search = not self._web_search_blocked and bool(self.web_search())
         if use_search:
-            tools.append(web_search_tool())
+            tools.append(web_search_tool(self.search_domains()))
         try:
             return self._chat(system, messages, tools, allow_tools)
         except Exception as e:
@@ -350,6 +397,7 @@ class LogicCore:
         self.tools = tools or ToolRegistry()
         self.approver = approver or (lambda _msg: False)   # 기본값: 승인 필요한 일은 하지 않음
         self._sources: list[dict] = []   # 이번 대답에서 인용한 웹 출처
+        self.search_scope = None         # 검색 사이트 제한 (limit_search_sites). 앱에서 넣어 줌
         self.notifier = notifier or (lambda _msg: None)
         self.profile = profile or CharacterProfile()   # 설정 창에서 바꾸면 다음 대화부터 반영
         self.state = BangbooState.load(self.data_dir / "state.json")
@@ -379,7 +427,7 @@ class LogicCore:
             if not resp.tool_calls or not allow:
                 return resp, used
 
-            messages.append({"role": "assistant", "content": resp.content})
+            messages.append({"role": "assistant", "content": history_blocks(resp.content) or resp.content})
             results = []
             for call in resp.tool_calls:
                 r = self.tools.execute(call.name, call.input, self.approver, self.notifier)
@@ -408,14 +456,15 @@ class LogicCore:
 
         # 3~4. LLM 호출(+도구) + 검증
         self._sources: list[dict] = []
+        if self.search_scope is not None:     # 지난 대답에서 정한 검색 사이트는 이번엔 풀어 둔다
+            self.search_scope.reset()
         resp, used = self._run_llm(system, messages)
         data = parse_llm_output(resp.text)
         if is_fallback(data) and (resp.text.strip() or resp.stop_reason == "max_tokens"):
             # 형식이 틀렸거나 잘림 → 같은 내용을 형식에 맞춰 한 번만 다시 받는다 (도구 없이)
             log.warning("LLM 답 형식 오류 (stop=%s): %r", resp.stop_reason, resp.text[:500])
             # 검색 결과 블록까지 그대로 돌려줘야 다시 쓸 때도 찾은 내용을 안다 (글만 주면 '검색 도구가 없다'고 함)
-            blocks = [b for b in resp.content if not (b.get("type") == "text" and not str(b.get("text", "")).strip())]
-            said = blocks or resp.text.strip() or "(잘림)"   # 빈 글 블록은 API가 거부해서 뺌
+            said = history_blocks(resp.content) or resp.text.strip() or "(잘림)"   # 빈 글·응답 전용 필드는 빼고
             retry_msgs = messages + [{"role": "assistant", "content": said},
                                      {"role": "user", "content": REPAIR_PROMPT}]
             try:

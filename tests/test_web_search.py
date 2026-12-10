@@ -72,6 +72,7 @@ def make_llm(client, search=True):
     recorded = []
     llm.on_usage = lambda model, u: recorded.append(u)
     llm.web_search, llm._web_search_blocked = (lambda: search), False
+    llm.search_domains = lambda: []
     return llm, recorded
 
 
@@ -166,3 +167,106 @@ def test_fit_bubble_cuts_long_answers_at_sentence_end():
 def test_search_results_become_sources_when_answer_has_no_citations():
     out = parse_response(resp(SEARCH, RESULTS, Block(type="text", text='{"subtitle": "30명이에요."}', citations=None)))
     assert out.sources == [{"title": "회사 소개", "url": "https://www.example.co.kr/about"}]
+
+
+# ── 검색 사이트 제한 ("잡코리아, 사람인에서 찾아줘") ──
+from logic_core.abilities.web import SearchScope, make_limit_sites_tool, scope_domain  # noqa: E402
+from logic_core.tools import ToolRegistry  # noqa: E402
+
+
+def run_scope_tool(confirm, enabled=True, sites=None):
+    scope = SearchScope()
+    reg = ToolRegistry()
+    reg.register(make_limit_sites_tool(scope, confirm, lambda: enabled))
+    sites = sites or [{"name": "잡코리아", "url": "https://www.jobkorea.co.kr/"}, {"name": "사람인", "url": "saramin.co.kr"}]
+    r = reg.execute("limit_search_sites", {"sites": sites}, lambda m: False, lambda m: None)
+    return scope, r
+
+
+def test_scope_tool_uses_confirmed_urls():
+    seen = []
+    scope, r = run_scope_tool(lambda p: seen.append(p) or [x["url"] for x in p])
+    assert seen[0][1]["url"] == "https://saramin.co.kr"            # 주소 앞 https:// 채워서 보여 줌
+    assert scope.domains == ["jobkorea.co.kr", "saramin.co.kr"] and not r.is_error
+
+
+def test_scope_tool_takes_user_edits_and_cancel():
+    scope, _ = run_scope_tool(lambda p: ["https://www.jobplanet.co.kr/companies"])
+    assert scope.domains == ["jobplanet.co.kr"]
+    scope, r = run_scope_tool(lambda p: None)
+    assert scope.domains == [] and "취소" in r.content
+
+
+def test_scope_tool_needs_web_search_on():
+    scope, r = run_scope_tool(lambda p: [x["url"] for x in p], enabled=False)
+    assert r.is_error and scope.domains == []
+
+
+def test_scope_domain_strips_www_and_rejects_bad_urls():
+    assert scope_domain("https://www.saramin.co.kr/zf_user") == "saramin.co.kr"
+    import pytest
+    from logic_core.tools import ToolError
+    with pytest.raises(ToolError):
+        scope_domain("javascript:alert(1)")
+
+
+def test_llm_sends_allowed_domains_only_when_scoped():
+    client = FakeClient(resp(CITED), resp(CITED))
+    llm, _ = make_llm(client)
+    domains = ["jobkorea.co.kr"]
+    llm.search_domains = lambda: domains
+    llm.chat("sys", [], [])
+    assert client.requests[0]["tools"][0]["allowed_domains"] == ["jobkorea.co.kr"]
+    domains.clear()
+    llm.chat("sys", [], [])
+    assert "allowed_domains" not in client.requests[1]["tools"][0]
+
+
+def test_scope_resets_every_answer(tmp_path):
+    class LLM:
+        def chat(self, system, messages, tools, allow_tools=True):
+            return LLMResponse('{"subtitle": "네."}')
+    core = LogicCore(LLM(), data_dir=tmp_path)
+    core.search_scope = SearchScope()
+    core.search_scope.domains = ["old.com"]
+    core.talk("안녕")
+    assert core.search_scope.domains == []
+
+
+def test_history_blocks_drop_unanswered_search_and_response_only_fields():
+    from logic_core.core import history_blocks
+    content = [
+        {"type": "text", "text": "확인해 볼게요.", "citations": None},
+        {"type": "text", "text": "  "},
+        {"type": "server_tool_use", "id": "srv_9", "name": "web_search", "input": {"query": "삼성전자"},
+         "caller": {"type": "direct"}},                                   # 결과 없이 남은 검색 → 뺌
+        {"type": "tool_use", "id": "t1", "name": "limit_search_sites", "input": {"sites": []}, "caller": {"x": 1}},
+        {"type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": {"query": "q"}},
+        {"type": "web_search_tool_result", "tool_use_id": "srv_1",
+         "content": [{"type": "web_search_result", "url": "u", "title": "t", "encrypted_content": "e", "page_age": None,
+                      "extra": 1}]},
+    ]
+    out = history_blocks(content)
+    assert [b["type"] for b in out] == ["text", "tool_use", "server_tool_use", "web_search_tool_result"]
+    assert out[1] == {"type": "tool_use", "id": "t1", "name": "limit_search_sites", "input": {"sites": []}}
+    assert out[3]["content"] == [{"type": "web_search_result", "url": "u", "title": "t", "encrypted_content": "e"}]
+
+
+def test_tool_round_resends_clean_history(tmp_path):
+    from logic_core.core import ToolCall
+    calls = []
+
+    class LLM:
+        def chat(self, system, messages, tools, allow_tools=True):
+            calls.append([dict(m) for m in messages])
+            if len(calls) == 1:
+                return LLMResponse("", tool_calls=[ToolCall("t1", "get_weather", {})], content=[
+                    {"type": "server_tool_use", "id": "srv_9", "name": "web_search", "input": {"query": "q"}},
+                    {"type": "tool_use", "id": "t1", "name": "get_weather", "input": {}}])
+            return LLMResponse('{"subtitle": "맑아요."}')
+
+    from logic_core.tools import Tool, ToolRegistry
+    reg = ToolRegistry()
+    reg.register(Tool("get_weather", "날씨", {"type": "object"}, lambda a: "맑음", "free"))
+    LogicCore(LLM(), tools=reg, data_dir=tmp_path).talk("날씨")
+    assert [b["type"] for b in calls[1][-2]["content"]] == ["tool_use"]
