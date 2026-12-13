@@ -171,3 +171,23 @@ def test_checker_next_day_not_skipped_while_thread_exits():
             break
         time.sleep(0.01)
     assert len(calls) == 2
+
+
+def test_std_streams_fixed_for_windowed_exe(monkeypatch):
+    """콘솔 없는 .exe처럼 stdout·stderr가 None이어도 tqdm 같은 진행률 표시가 죽지 않게."""
+    import sys
+    from logic_core.paths import ensure_std_streams
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    assert ensure_std_streams() == ["stdout", "stderr"]
+    sys.stderr.write("진행률 10%\r")          # 예전엔 여기서 AttributeError
+    print("아무 말")
+    assert ensure_std_streams() == []          # 이미 있으면 건드리지 않음
+
+
+def test_std_streams_untouched_in_console():
+    import sys
+    from logic_core.paths import ensure_std_streams
+    before = (sys.stdout, sys.stderr)
+    assert ensure_std_streams() == []
+    assert (sys.stdout, sys.stderr) == before

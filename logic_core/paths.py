@@ -62,3 +62,15 @@ def own_paths() -> list[Path]:
     if is_frozen():
         paths.append(Path(sys.executable).resolve().parent)
     return paths
+
+
+def ensure_std_streams() -> list[str]:
+    """콘솔 없는 .exe(PyInstaller console=False)에선 sys.stdout·sys.stderr가 None이다.
+    그러면 진행률 표시(tqdm)나 print를 쓰는 라이브러리가 'NoneType'의 write를 부르다 AttributeError로 죽음
+    (예: 의미 검색 모델 fastembed를 불러올 때). 빈 곳(os.devnull)으로 이어 둔다. 바꾼 이름 목록을 돌려줌."""
+    fixed = []
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))
+            fixed.append(name)
+    return fixed

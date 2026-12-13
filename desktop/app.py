@@ -57,7 +57,7 @@ from logic_core.core import AnthropicLLM, LogicCore, summarize_tools
 from logic_core.errors import describe_error
 from logic_core.keystore import KeyStore, resolve_api_key
 from logic_core.logs import get_logger, setup_logging
-from logic_core.paths import own_paths, prepare_user_dir
+from logic_core.paths import ensure_std_streams, own_paths, prepare_user_dir
 from logic_core.persona import CharacterProfile, make_example
 from logic_core.reminders import DueReminder, ReminderStore, alarm_text
 from logic_core.reminders import describe as describe_reminder
@@ -1333,6 +1333,7 @@ class BangbooApp(QObject):
 
 
 def main() -> None:
+    std_fixed = ensure_std_streams()   # 콘솔 없는 .exe: 표준 출력이 없으면 라이브러리가 쓰다 죽음 (가장 먼저)
     # 묶음 점검: Bangboo.exe --selftest 결과파일  (build.ps1이 빌드 직후 실행. 창을 띄우지 않음)
     if "--selftest" in sys.argv:
         from logic_core.selftest import main as selftest
@@ -1344,6 +1345,8 @@ def main() -> None:
     os.chdir(prepare_user_dir())
     log_path = setup_logging()
     log.info("방부 v%s 시작 (폴더: %s, 로그: %s)", __version__, Path.cwd(), log_path)
+    if std_fixed:
+        log.info("콘솔 없이 실행: 표준 %s을 빈 곳으로 연결", "·".join(std_fixed))
     load_dotenv()   # 예전 방식(.env의 키)도 계속 지원
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)   # 창을 숨겨도 트레이에서 계속 실행

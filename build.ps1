@@ -29,6 +29,13 @@ if (-not $SkipTests) {
 }
 
 Step "실행 파일 빌드 (PyInstaller)"
+# 예전 빌드 폴더(dist\Bangboo)를 지우고 새로 만드는데, 거기서 실행 중인 프로그램이 있으면 '액세스가 거부되었습니다'로 실패함
+$distDir = Join-Path $PSScriptRoot "dist\Bangboo"
+$busy = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($distDir, [StringComparison]::OrdinalIgnoreCase) }
+if ($busy) {
+    $busy | ForEach-Object { Write-Host "  실행 중: $($_.ProcessName) (PID $($_.Id))" -ForegroundColor Yellow }
+    throw "dist\Bangboo 안의 프로그램이 실행 중이라 빌드 폴더를 지울 수 없어요. 방부를 종료하고(BangbooMCP.exe를 쓰는 Claude Desktop도 종료) 다시 빌드해 주세요."
+}
 pyinstaller bangboo.spec --noconfirm --clean
 if ($LASTEXITCODE -ne 0) { throw "빌드에 실패했어요." }
 $exe = "dist\Bangboo\Bangboo.exe"
