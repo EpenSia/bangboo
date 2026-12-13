@@ -143,3 +143,31 @@ def test_build_files_read_with_utf8():
     assert "read_text()" not in spec
     for name in ("build.ps1", "installer/bangboo.iss"):          # PowerShell 5.1·Inno Setup이 한글을 읽도록 BOM
         assert paths.resource(*name.split("/")).read_bytes().startswith(b"\xef\xbb\xbf")
+
+
+def test_checker_next_day_not_skipped_while_thread_exits():
+    """확인을 끝낸 스레드가 아직 사라지기 전(같은 순간)에 다음 날 확인이 와도 건너뛰지 않음."""
+    import threading
+    calls, release = [], threading.Event()
+
+    def fetch():
+        calls.append(1)
+        return None
+
+    checker = UpdateChecker(fetch)
+    real_refresh = checker._refresh
+
+    def slow_exit(today):                 # 일은 끝냈지만 스레드는 아직 살아 있는 상태를 만듦
+        real_refresh(today)
+        release.wait(2)
+
+    checker._refresh = slow_exit
+    checker.get(date(2026, 12, 1)); wait_checked(checker)
+    checker._refresh = real_refresh
+    checker.get(date(2026, 12, 2))
+    release.set()
+    for _ in range(200):
+        if len(calls) == 2:
+            break
+        time.sleep(0.01)
+    assert len(calls) == 2

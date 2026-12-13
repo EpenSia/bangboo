@@ -61,21 +61,29 @@ class UpdateChecker:
         self.fetch = fetch
         self.latest: Release | None = None
         self.checked_on: date | None = None
-        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._running = False     # 확인 중인지. 스레드가 '살아 있는지'로 보면, 일을 끝내고 막 사라지는 순간엔
+                                  # 아직 살아 있다고 나와서 다음 날 확인을 건너뛸 수 있음
 
     def get(self, today: date | None = None) -> Release | None:
         today = today or date.today()
-        if self.checked_on != today and (self._thread is None or not self._thread.is_alive()):
-            self._thread = threading.Thread(target=self._refresh, args=(today,), daemon=True)
-            self._thread.start()
+        with self._lock:
+            start = self.checked_on != today and not self._running
+            if start:
+                self._running = True
+        if start:
+            threading.Thread(target=self._refresh, args=(today,), daemon=True).start()
         return self.latest
 
     def _refresh(self, today: date) -> None:
         try:
-            self.latest = self.fetch()
+            latest = self.fetch()
         except Exception:
-            self.latest = None
-        self.checked_on = today
+            latest = None
+        with self._lock:
+            self.latest = latest
+            self.checked_on = today
+            self._running = False
 
 
 class UpdateTrigger:
