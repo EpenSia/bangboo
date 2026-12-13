@@ -80,6 +80,17 @@ def _keyring() -> str:
     return type(keyring.get_keyring()).__name__
 
 
+def _mcp_server() -> str:
+    """다른 AI 앱용 방부 MCP 서버(BangbooMCP.exe)가 옆에 있는지. 개발 중에는 실행 파일 대신 모듈을 확인."""
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve().parent / "BangbooMCP.exe"
+        if not exe.exists():
+            raise FileNotFoundError(f"{exe.name} 없음")
+        return exe.name
+    importlib.import_module("logic_core.mcp_server")
+    return "logic_core.mcp_server"
+
+
 CHECKS = [
     Check("Claude API (anthropic)", True, _imp("anthropic", "pydantic", "httpx")),
     Check("키 저장 (keyring)", True, _keyring),
@@ -92,6 +103,7 @@ CHECKS = [
     Check("음성 명령 VAD 파일", False, _whisper_assets),
     Check("의미 검색 (fastembed)", False, _imp("fastembed")),
     Check("의미 검색 실행기 (onnxruntime)", False, _onnx),
+    Check("다른 AI 앱용 MCP 서버 (BangbooMCP.exe)", False, _mcp_server),
 ]
 
 

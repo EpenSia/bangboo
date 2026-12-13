@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEasingCurve, QPoint, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QMovie, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QMovie, QPainter, QPalette, QPixmap, QStandardItem, QStandardItemModel
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMenu, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCompleter, QLabel, QLineEdit, QMenu, QVBoxLayout, QWidget
 
 from desktop.arcade_widgets import BangbooHudDock, ChamferedBubble, ChamferedInputFrame
 from desktop.ui_logic import (
@@ -21,6 +21,8 @@ WINDOW_SIZE = (306, 424)
 CHARACTER_SIZE = 152
 BUBBLE_AREA_HEIGHT = 186
 INPUT_AREA_HEIGHT = 44
+INPUT_PLACEHOLDER = "말 걸기 · /로 명령어 (↑↓ 기록)"
+COMPLETER_MIN_WIDTH = 440
 DRAG_THRESHOLD = 5
 
 BADGE_STYLE = ("QLabel { background: #2F5E5A; color: #FFFDF5; border-radius: 9px; padding: 2px 7px; "
@@ -28,11 +30,48 @@ BADGE_STYLE = ("QLabel { background: #2F5E5A; color: #FFFDF5; border-radius: 9px
 
 
 class HistoryLineEdit(QLineEdit):
-    """↑/↓로 예전에 보낸 말을 다시 불러오는 입력창."""
+    """↑/↓로 예전에 보낸 말을 다시 불러오는 입력창. '/'를 치면 명령어 자동완성 목록이 뜬다."""
+
+    submit_requested = Signal()   # 인자가 필요 없는 명령을 목록에서 고르면 바로 보내기
 
     def __init__(self, history: InputHistory):
         super().__init__()
+        self._needs_args: set[str] = set()
         self.history = history
+        self.just_completed = False   # 자동완성 목록에서 고른 Enter가 바로 '보내기'까지 되지 않게
+        self._model = QStandardItemModel(self)
+        self.completer_ = QCompleter(self._model, self)
+        self.completer_.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        self.completer_.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        self.completer_.setCompletionRole(Qt.ItemDataRole.EditRole)    # 맞춰 보는 건 명령 이름
+        self.completer_.setMaxVisibleItems(9)
+        self.completer_.popup().setMinimumWidth(COMPLETER_MIN_WIDTH)
+        self.completer_.activated[str].connect(self._on_completed)
+        self.setCompleter(self.completer_)
+
+    def set_commands(self, rows: list[tuple[str, str]], needs_args: set[str] | None = None) -> None:
+        """자동완성 항목 바꾸기: (입력될 글, 목록에 보일 글). needs_args: 고른 뒤 인자를 더 쓰는 명령."""
+        self._model.clear()
+        self._needs_args = set(needs_args or ())
+        for insert, shown in rows:
+            item = QStandardItem(shown)
+            item.setData(insert, Qt.ItemDataRole.EditRole)
+            item.setData(shown, Qt.ItemDataRole.DisplayRole)
+            item.setToolTip(shown)
+            self._model.appendRow(item)
+
+    def _on_completed(self, text: str) -> None:
+        self.just_completed = True   # 같은 Enter로 returnPressed가 와도 무시
+        QTimer.singleShot(0, lambda: self._after_completed(text))
+
+    def _after_completed(self, text: str) -> None:
+        self.just_completed = False
+        if text in self._needs_args:
+            self.setText(text + " ")      # 인자를 이어서 쓰게 (예: /focus 50)
+            self.end(False)
+        else:
+            self.setText(text)
+            self.submit_requested.emit()  # 인자가 필요 없으면 고르는 순간 실행
 
     def mousePressEvent(self, event) -> None:
         window = self.window()
@@ -42,6 +81,9 @@ class HistoryLineEdit(QLineEdit):
         super().mousePressEvent(event)
 
     def keyPressEvent(self, event) -> None:
+        if self.completer_.popup().isVisible():   # 목록이 떠 있으면 ↑↓·Enter는 목록 고르기
+            super().keyPressEvent(event)
+            return
         if event.key() == Qt.Key.Key_Up:
             self.setText(self.history.previous(self.text()))
             self.end(False)
@@ -133,8 +175,9 @@ class CharacterWindow(QWidget):
         input_layout.setContentsMargins(2, 0, 2, 2)
         self.history = InputHistory()
         self.input = HistoryLineEdit(self.history)
-        self.input.setPlaceholderText("명령 입력… (↑↓ 기록, Esc 닫기)")
+        self.input.setPlaceholderText(INPUT_PLACEHOLDER)
         self.input.returnPressed.connect(self._send)
+        self.input.submit_requested.connect(self._send)
         self.input_frame = ChamferedInputFrame(self.input)
         self.input_frame.hide()
         input_layout.addWidget(self.input_frame)
@@ -287,7 +330,13 @@ class CharacterWindow(QWidget):
         if not busy:
             self.input.setFocus()
 
+    def set_commands(self, rows: list[tuple[str, str]], needs_args: set[str] | None = None) -> None:
+        """'/' 자동완성 목록 (개발자 모드를 켜고 끄면 다시 부름)."""
+        self.input.set_commands(rows, needs_args)
+
     def _send(self) -> None:
+        if self.input.just_completed:   # 목록에서 고른 Enter는 _after_completed가 처리
+            return
         text = self.input.text().strip()
         if not text or self.busy:
             return

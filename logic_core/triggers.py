@@ -33,6 +33,7 @@ class Notice:
     priority: str = "info"    # info / warn / urgent
     action: str | None = None  # 예: "open_settings:API 키" — 화면에서 버튼·메뉴로 처리
     counts: bool = True       # False면 하루 알림 횟수에 넣지 않음 (생일처럼 1년에 한 번뿐인 것)
+    reason: str = ""          # 왜 이 말을 했는지 (다음 대화에서 Claude가 이어서 설명할 수 있게)
 
 
 class Trigger(Protocol):

@@ -40,6 +40,7 @@ class GeneralSettings:
     web_permission: str = "approve"      # 웹 페이지 읽기(링크 요약): approve / notify
     theme: str = "retro"                 # 화면 테마: retro(브라운관·카세트) / classic(처음 디자인)
     web_search: bool = True              # 인터넷 검색 (Claude 웹 검색: 1,000번에 $10, 대답 한 번에 최대 3번)
+    dev_mode: bool = False               # 개발자 모드: 시험용 '/' 명령(/notice, /energy, /debug, /state) 보이기
 
     @classmethod
     def from_dict(cls, data: dict | None) -> GeneralSettings:
@@ -65,6 +66,7 @@ class GeneralSettings:
             else "approve",
             theme=data.get("theme") if data.get("theme") in ("retro", "classic") else "retro",
             web_search=bool(data.get("web_search", True)),
+            dev_mode=bool(data.get("dev_mode", False)),
         )
 
     def to_dict(self) -> dict:

@@ -43,6 +43,14 @@ if ($p.ExitCode -eq 1) { throw "꼭 필요한 것이 .exe에 빠졌어요 (위 �
 elseif ($p.ExitCode -eq 2) { Write-Host "일부 기능이 빠졌어요 (위 △ 줄). 그 패키지를 설치하고 다시 빌드하면 들어가요." -ForegroundColor Yellow }
 elseif ($p.ExitCode -ne 0) { throw "묶음 점검이 실행되지 않았어요 (종료 코드 $($p.ExitCode))." }
 
+Step "방부 MCP 서버 점검 (BangbooMCP.exe가 initialize에 답하는지)"
+$mcpExe = "dist\Bangboo\BangbooMCP.exe"
+if (-not (Test-Path $mcpExe)) { throw "$mcpExe 가 만들어지지 않았어요." }
+$init = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+$answer = $init | & $mcpExe
+if ($answer -notmatch '"name": "bangboo"') { throw "BangbooMCP.exe가 제대로 답하지 않았어요: $answer" }
+Write-Host "BangbooMCP.exe 응답 정상"
+
 if ($CertThumbprint) {
     Step "코드 서명"
     signtool sign /sha1 $CertThumbprint /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe

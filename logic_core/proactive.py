@@ -58,6 +58,36 @@ def greeting_text(state: BangbooState, now: datetime) -> tuple[str, str]:
     return text, emotion
 
 
+def _when(t: datetime, now: datetime) -> str:
+    """'오늘 09:10' / '어제 23:40' / '12월 3일 18:00'처럼 사람이 읽기 쉬운 시각."""
+    if t.date() == now.date():
+        return f"오늘 {t:%H:%M}"
+    if t.date() == now.date() - timedelta(days=1):
+        return f"어제 {t:%H:%M}"
+    return f"{t.month}월 {t.day}일 {t:%H:%M}"
+
+
+def greeting_reason(state: BangbooState, now: datetime) -> str:
+    """greeting_text가 그 인사를 고른 이유. 나중에 '왜 서운했어?'라고 물으면 Claude가 이걸 보고 답한다."""
+    gap = now - state.last_interaction
+    hours = int(gap.total_seconds() // 3600)
+    sulky = state.mood <= SULKY_MOOD
+    parts = []
+    if gap.days >= 2:
+        parts.append(f"마지막으로 이야기한 {_when(state.last_interaction, now)} 이후 {gap.days}일 만에 다시 만남")
+        if sulky:
+            parts.append("그동안 못 봐서 서운해진 상태였음")
+    elif sulky:
+        if hours >= 1:
+            parts.append(f"마지막으로 이야기한 {_when(state.last_interaction, now)} 이후 {hours}시간 넘게 "
+                         "말을 못 해서 서운해진 상태였음")
+        else:
+            parts.append("기분이 가라앉아 서운해진 상태였음")
+    if state.energy < LOW_ENERGY:
+        parts.append("에너지(배터리)가 거의 바닥이라 충전을 부탁함")
+    return ", ".join(parts)
+
+
 def farewell_text(state: BangbooState, now: datetime) -> tuple[str, str]:
     """종료할 때 인사 (문장, 감정). 시간대·기분·에너지에 따라 달라짐."""
     sulky = state.mood <= SULKY_MOOD
@@ -92,13 +122,16 @@ class DailyBriefingTrigger:
         greeted = self.greeted_on == now.date()
         if greeted and not weather:
             return []   # 인사도 했고 날씨도 없으면 할 말이 없음
+        reason = "하루 첫 브리핑으로 오늘 날씨를 알려 줌"
         if greeted:
             text, emotion = f"오늘 날씨 알려 드릴게요. {weather}", "neutral"
         else:
-            text, emotion = greeting_text(self.get_state(), now)
+            state = self.get_state()
+            text, emotion = greeting_text(state, now)
+            reason = greeting_reason(state, now) or "오늘 처음 만나서 인사함"
             if weather:
                 text = f"{text} {weather}"
-        return [Notice(id=f"daily-briefing:{now.date().isoformat()}", text=text, emotion=emotion)]
+        return [Notice(id=f"daily-briefing:{now.date().isoformat()}", text=text, emotion=emotion, reason=reason)]
 
 
 # ── 서운함 ────────────────────────────────────────────────
@@ -118,8 +151,10 @@ class LonelyTrigger:
             text, emotion = "…저 여기 있어요. 심심해요.", "sad"
         else:
             text, emotion = "주인님, 바빠요? 저 여기서 기다리고 있어요~", "neutral"
+        hours = int((now - state.last_interaction).total_seconds() // 3600)
+        reason = f"켜 둔 채로 {hours}시간 넘게 주인이 말을 걸지 않아서 먼저 말을 걺"
         # 마지막으로 이야기한 시각이 같으면 같은 알림 → 말을 걸기 전까지 한 번만
-        return [Notice(id=f"lonely:{state.last_interaction.isoformat()}", text=text, emotion=emotion)]
+        return [Notice(id=f"lonely:{state.last_interaction.isoformat()}", text=text, emotion=emotion, reason=reason)]
 
 
 # ── 에너지 부족 ───────────────────────────────────────────
@@ -135,7 +170,8 @@ class LowEnergyTrigger:
             text = "배터리가 다 돼 가요… 충전도 안 해 주고… 흑."
         else:
             text = "배터리가 거의 없어요… '충전해 줄게'라고 말해 주면 기운 날 것 같아요!"
-        return [Notice(id=f"low-energy:{now.date().isoformat()}", text=text, emotion="sleepy")]
+        return [Notice(id=f"low-energy:{now.date().isoformat()}", text=text, emotion="sleepy",
+                       reason="에너지(배터리)가 거의 바닥나서 충전을 부탁함")]
 
 
 # ── 쉬는 시간 ─────────────────────────────────────────────

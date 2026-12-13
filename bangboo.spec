@@ -84,4 +84,27 @@ exe = EXE(
     console=False,          # 콘솔 창 없이 (오류는 %LOCALAPPDATA%\BangbooButler\data\logs에)
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, name="Bangboo", upx=False)
+# 방부 MCP 서버: 다른 AI 앱(Claude Desktop 등)이 실행해 표준 입출력으로 대화하므로 콘솔 프로그램이어야 함.
+# 같은 폴더에 함께 넣어 라이브러리를 나눠 씀 (Bangboo.exe 옆의 BangbooMCP.exe).
+b = Analysis(
+    [str(ROOT / "run_mcp_server.py")],
+    pathex=[str(ROOT)],
+    binaries=binaries,
+    datas=[],
+    hiddenimports=hiddenimports,
+    excludes=["pytest", "tests", "tkinter", "matplotlib", "PySide6"],   # 화면 없음
+    noarchive=False,
+)
+pyz_mcp = PYZ(b.pure)
+exe_mcp = EXE(
+    pyz_mcp,
+    b.scripts,
+    [],
+    exclude_binaries=True,
+    name="BangbooMCP",
+    icon=str(ROOT / "assets" / "bangboo.ico"),
+    version=version_info,
+    console=True,           # 표준 입출력 필요 (AI 앱이 숨겨서 실행하므로 창은 보이지 않음)
+    upx=False,
+)
+coll = COLLECT(exe, a.binaries, a.datas, exe_mcp, b.binaries, b.datas, name="Bangboo", upx=False)

@@ -145,8 +145,51 @@ class SecretStore:
         return {k: v for k in cfg.env_keys if (v := self.get(cfg.name, k)) is not None}
 
 
-def claude_desktop_config_path() -> Path:
-    return Path(os.environ.get("APPDATA", "")) / "Claude" / "claude_desktop_config.json"
+CLAUDE_CONFIG_NAME = "claude_desktop_config.json"
+
+
+def claude_desktop_config_candidates(appdata: str | None = None, localappdata: str | None = None) -> list[Path]:
+    """Claude Desktop 설정 파일이 있을 수 있는 곳 (실제로 읽을 가능성이 높은 순서).
+
+    - Microsoft Store판(최근): %LOCALAPPDATA%/Claude-Data/claude_<패키지 접미사>/claude_desktop_config.json
+    - Microsoft Store판(예전): %LOCALAPPDATA%/Packages/Claude_<접미사>/LocalCache/Roaming/Claude/...
+      (데이터를 Claude-Data로 옮긴 뒤에는 '.user-data-left…' 표시만 남고 이 파일은 읽지 않음)
+    - 설치 프로그램판: %APPDATA%/Claude/claude_desktop_config.json
+    """
+    appdata = appdata if appdata is not None else os.environ.get("APPDATA", "")
+    localappdata = localappdata if localappdata is not None else os.environ.get("LOCALAPPDATA", "")
+    out: list[Path] = []
+    if localappdata:
+        local = Path(localappdata)
+        try:
+            data_dirs = sorted(d for d in (local / "Claude-Data").glob("*") if d.is_dir())
+        except OSError:
+            data_dirs = []
+        for d in data_dirs:
+            out.append(d / CLAUDE_CONFIG_NAME)
+        try:
+            pkgs = sorted((local / "Packages").glob("Claude_*"))
+        except OSError:
+            pkgs = []
+        for pkg in pkgs:
+            folder = pkg / "LocalCache" / "Roaming" / "Claude"
+            if folder.is_dir() and not any(folder.glob(".user-data-left*")):   # 옮겨 간 뒤의 빈 자리는 제외
+                out.append(folder / CLAUDE_CONFIG_NAME)
+    out.append(Path(appdata) / "Claude" / CLAUDE_CONFIG_NAME)
+    return out
+
+
+def claude_desktop_config_path(appdata: str | None = None, localappdata: str | None = None) -> Path:
+    """Claude Desktop이 실제로 읽는 설정 파일: 위 순서에서 설정 파일이 이미 있는 첫 곳, 없으면 첫 후보.
+
+    Store판 폴더가 있으면 %APPDATA%보다 먼저 본다 (Store판은 %APPDATA%/Claude 파일을 읽지 않음).
+    """
+    candidates = claude_desktop_config_candidates(appdata, localappdata)
+    store = [c for c in candidates[:-1]]
+    for c in store:
+        if c.exists():
+            return c
+    return store[0] if store else candidates[-1]
 
 
 def import_claude_desktop(text: str) -> tuple[list[tuple[McpServerConfig, dict[str, str]]], list[str]]:
@@ -163,11 +206,21 @@ def import_claude_desktop(text: str) -> tuple[list[tuple[McpServerConfig, dict[s
         if not d.get("command") or not name:
             skipped.append(f"{raw_name}: 실행 명령이 없어요")
             continue
+        if _is_bangboo_server(d):
+            skipped.append(f"{raw_name}: 방부 자신의 서버라서 건너뛰었어요")
+            continue
         env = {str(k): str(v) for k, v in (d.get("env") or {}).items()}
         cfg = McpServerConfig(name=name, command=str(d["command"]), args=[str(a) for a in d.get("args") or []],
                               env_keys=sorted(env))
         found.append((cfg, env))
     return found, skipped
+
+
+def _is_bangboo_server(d: dict) -> bool:
+    """Claude Desktop에 등록해 둔 '방부 MCP 서버'인지 (방부가 자기 자신에게 연결하지 않게)."""
+    parts = [str(d.get("command") or "")] + [str(a) for a in d.get("args") or []]
+    from pathlib import PureWindowsPath   # \ 와 / 둘 다 구분자로
+    return any(PureWindowsPath(p).name.lower() in ("bangboomcp.exe", "bangboomcp", "run_mcp_server.py") for p in parts)
 
 
 # ── 클라이언트 (stdio) ────────────────────────────────────

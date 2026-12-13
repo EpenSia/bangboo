@@ -17,7 +17,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Protocol
 
@@ -398,6 +398,35 @@ def summarize_tools(used: list[dict]) -> str:
     return f"[사용한 도구: {', '.join(parts)}]\n"
 
 
+# ── 방부가 먼저 한 말 ─────────────────────────────────────
+REMARK_KEEP = 3                       # 프롬프트에 넣는 최근 '먼저 한 말' 수
+REMARK_TTL = timedelta(hours=3)       # 이보다 오래된 말은 넣지 않음
+REMARK_RULE = ("(아래는 방부가 미리 정해 둔 문장으로 주인에게 먼저 건넨 말이에요. 방부 자신이 한 말이니, "
+               "주인이 이 말을 두고 물으면 모른다고 하지 말고 적힌 이유를 바탕으로 이어서 답해요. "
+               "이미 전한 내용(날씨 등)은 다시 되풀이하지 말고, 주인이 물은 것에만 답해요.)")
+
+
+@dataclass
+class Remark:
+    at: datetime
+    text: str
+    reason: str = ""
+
+
+def remarks_prompt(remarks: list[Remark], now: datetime) -> str:
+    """최근에 먼저 한 말 → 시스템 프롬프트 블록. 넣을 게 없으면 빈 문자열."""
+    recent = [r for r in list(remarks) if timedelta(0) <= now - r.at <= REMARK_TTL][-REMARK_KEEP:]
+    if not recent:
+        return ""
+    lines = []
+    for r in recent:
+        line = f'- {r.at:%H:%M} "{r.text}"'
+        if r.reason:
+            line += f" — 이유: {r.reason}"
+        lines.append(line)
+    return "[방부가 먼저 한 말] " + REMARK_RULE + "\n" + "\n".join(lines)
+
+
 # ── 로직코어 ──────────────────────────────────────────────
 class LogicCore:
     def __init__(
@@ -422,15 +451,25 @@ class LogicCore:
         self.memory = BangbooMemory.load(self.data_dir / "memory")
         # 꺼져 있던 시간은 '잠'으로 처리 (에너지 충전, 서운함은 상한까지만)
         self.state.wake(now)
+        self.remarks: list[Remark] = []  # 방부가 먼저 한 말 (인사·알림). 파일로 남기지 않음
+
+    def note_remark(self, text: str, reason: str = "", now: datetime | None = None) -> None:
+        """미리 정해 둔 문장으로 먼저 말을 걸었을 때 부른다. API는 부르지 않고, 다음 대화 프롬프트에 함께 실린다."""
+        text = (text or "").strip()
+        if not text:
+            return
+        self.remarks.append(Remark(at=now or datetime.now(), text=text[:300], reason=(reason or "").strip()[:200]))
+        del self.remarks[:-REMARK_KEEP * 3]   # 기록이 끝없이 커지지 않게
 
     def build_system_prompt(self, user_text: str, now: datetime) -> str:
         # 앞부분(캐릭터·규칙)은 잘 안 바뀌어서 캐시로 재사용, 뒷부분(시각·상태·기억)은 매번 새로
         static = "\n\n".join([build_persona(self.profile), TOOL_RULES, OUTPUT_RULES])
-        dynamic = "\n\n".join([
+        dynamic = "\n\n".join(part for part in [
             f"[지금 시각] {now:%Y-%m-%d %H:%M} ({'월화수목금토일'[now.weekday()]}요일)",
             self.state.to_prompt(),
+            remarks_prompt(self.remarks, now),
             self.memory.to_prompt(user_text, now=now),
-        ])
+        ] if part)
         return static + CACHE_MARK + dynamic
 
     def _run_llm(self, system: str, messages: list[dict]) -> tuple[LLMResponse, list[dict]]:

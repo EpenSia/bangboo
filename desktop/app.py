@@ -19,9 +19,10 @@ from datetime import date, datetime
 from dotenv import load_dotenv
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
 
 from desktop.character import CharacterWindow, load_pixmap
+from desktop import command_catalog
 from desktop.fullscreen import idle_seconds, is_fullscreen_app_active
 from desktop.appearance import AppearanceStore
 from desktop.settings_dialog import SettingsDialog
@@ -59,12 +60,13 @@ from logic_core.logs import get_logger, setup_logging
 from logic_core.paths import own_paths, prepare_user_dir
 from logic_core.persona import CharacterProfile, make_example
 from logic_core.reminders import DueReminder, ReminderStore, alarm_text
+from logic_core.reminders import describe as describe_reminder
 from logic_core.settings import Settings
 from logic_core.abilities.cleanup import AutoCleaner, CleanupReportTrigger
 from logic_core.abilities.weather import get_weather
 from logic_core.proactive import (
     farewell_text,
-    BreakReminderTrigger, DailyBriefingTrigger, LonelyTrigger, LowEnergyTrigger, WeatherLine, greeting_text,
+    BreakReminderTrigger, DailyBriefingTrigger, LonelyTrigger, LowEnergyTrigger, WeatherLine, greeting_reason, greeting_text,
 )
 from logic_core.rag.assistant import RagIndexer, register_rag_tools
 from logic_core.rag.semantic import SemanticIndex
@@ -245,6 +247,7 @@ class BangbooApp(QObject):
         self.worker = TalkWorker(self.core)
         self.worker.moveToThread(self.worker_thread)
         self.window.message_sent.connect(self._on_message)
+        self._refresh_commands()                 # '/'를 치면 뜨는 명령어 목록
         self.talk_requested.connect(self.worker.run)   # 스레드가 달라서 자동으로 큐 연결
         self.worker.finished.connect(self._on_reply)
         self.worker.failed.connect(self._on_error)
@@ -322,10 +325,12 @@ class BangbooApp(QObject):
             self.open_settings(TAB_API, first_run=True)
         else:
             # 오랜만인지, 삐졌는지, 지쳤는지에 따라 인사가 달라짐
-            text, emotion = greeting_text(self.core.state, datetime.now())
+            now = datetime.now()
+            text, emotion = greeting_text(self.core.state, now)
+            reason = greeting_reason(self.core.state, now) or "프로그램을 켜서 인사함"
             if source == "env":
                 text += " (지금은 .env의 키를 쓰고 있어요. 'API 키 바꿔줘'라고 하면 더 안전하게 등록할 수 있어요.)"
-            self._say(text, emotion)
+            self._say(text, emotion, remark=reason)
             self.daily.greeted_on = date.today()   # 오늘 브리핑에서는 날씨만
         # 방부를 켠 것도 만난 것 → 켜자마자 '오래 안 왔네' 알림이 뜨지 않게
         self.core.state.last_interaction = datetime.now()
@@ -370,6 +375,7 @@ class BangbooApp(QObject):
             self.core.llm.model = g.model_chat or os.getenv("BANGBOO_MODEL") or DEFAULT_MODEL
             self.core.llm.doc_model = g.model_docs or self.core.llm.model
         self.notices.policy = g.notice_policy()
+        self._refresh_commands()              # 개발자 모드를 켜고 끄면 '/' 목록도
         log.info("일반 설정 변경: 대화 모델 %s, 예산 %.2f", g.model_chat or "(기본)", g.budget_usd)
 
     @Slot(object)
@@ -489,9 +495,14 @@ class BangbooApp(QObject):
         self._say("새 모습 어때요?", "happy")
 
     # ── 말하기 ────────────────────────────────────────────
-    def _say(self, subtitle: str, emotion: str, alarm: bool = False) -> None:
-        """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이). 목소리를 켰으면 소리도."""
+    def _say(self, subtitle: str, emotion: str, alarm: bool = False, remark: str | None = None) -> None:
+        """지금 캐릭터의 말소리로 말풍선을 띄운다 (웅나, 냐옹, 또는 말소리 없이). 목소리를 켰으면 소리도.
+
+        remark: 먼저 건넨 말(인사·알림)일 때 그 이유. 주면 다음 대화 때 Claude가 이 말을 알고 이어서 답한다.
+        """
         self.chatlog.add("bangboo", subtitle)
+        if remark is not None:
+            self.core.note_remark(subtitle, remark)
         pack = self.core.profile.voice_pack()
         speech = make_speech(subtitle, emotion, pack)
         self.window.say(speech, subtitle, emotion)
@@ -691,6 +702,11 @@ class BangbooApp(QObject):
         if self._quitting:
             return
         self.chatlog.add("user", text)
+        if is_command(text):
+            text = command_catalog.canonical(text)       # '/방해금지' → '/dnd' (한국어 별칭)
+            if command_catalog.is_dev_command(text) and not self.settings.general.dev_mode:
+                self._notice(command_catalog.unknown_text(text, dev_mode=False))   # 시험용 명령은 개발자 모드에서만
+                return
         if wants_quit(text):                            # "/quit", "종료해줘", "방부 꺼줘" → 인사하고 종료
             self.quit()
             return
@@ -805,9 +821,11 @@ class BangbooApp(QObject):
             return
         if cmd == "/notice":
             # 조용한 시간·한도와 상관없이 지금 상태로 인사를 해 봄 (테스트용)
-            text, emotion = greeting_text(self.core.state, datetime.now())
+            now = datetime.now()
+            text, emotion = greeting_text(self.core.state, now)
             weather = self.weather_line.get()
-            self._say(f"{text} {weather}" if weather else text, emotion)
+            self._say(f"{text} {weather}" if weather else text, emotion,
+                      remark=greeting_reason(self.core.state, now) or "인사 시험(/notice)")
             return
         if cmd == "/dnd":
             self._toggle_dnd()
@@ -829,6 +847,19 @@ class BangbooApp(QObject):
             self.open_settings()
             return
 
+        dev = self.settings.general.dev_mode
+        if cmd == "/help":
+            self._show_dialog(cmd, command_catalog.help_text(dev))
+            self._notice("명령어 목록을 창으로 띄워 뒀어요. '/'를 치면 입력창에도 떠요.")
+            return
+        if command_catalog.find(cmd) is None:
+            self._notice(command_catalog.unknown_text(text, dev))   # 오타가 LLM으로 넘어가 비용을 쓰지 않게
+            return
+        if cmd == "/reminders":
+            text = self._reminder_command(text)
+            if not text:
+                return
+
         result = handle_command(self.core, text, APP_HELP)
         self.window.set_emotion(self.core.state.emotion())   # /energy 등으로 상태가 바뀌었을 수 있음
         if needs_dialog(result):
@@ -836,6 +867,37 @@ class BangbooApp(QObject):
             self._notice(f"{cmd} 결과를 창으로 띄워 뒀어요.")
         else:
             self._notice(result)
+
+    def _reminder_command(self, text: str) -> str:
+        """'/알림 취소'(번호 없이) → 목록에서 고르기, '/알림 취소 1' → 1번째 알림.
+        처리를 끝냈으면 빈 문자열, 아니면 공통 명령으로 넘길 글을 돌려준다."""
+        parts = text.split()
+        if len(parts) < 2 or parts[1].lower() not in ("cancel", "취소", "삭제", "지우기"):
+            return text
+        items = self.reminders.list()
+        if not items:
+            self._notice("등록된 알림이 없어요.")
+            return ""
+        now = datetime.now()
+        if len(parts) == 2:
+            labels = [f"{i}. {describe_reminder(r, now)}" for i, r in enumerate(items, 1)]
+            choice, ok = QInputDialog.getItem(self.window, "방부 알림 지우기", "지울 알림을 고르세요:", labels, 0, False)
+            if not ok:
+                return ""
+            rid = items[labels.index(choice)].id
+            return f"/reminders cancel {rid}"
+        if parts[2].isdigit():
+            n = int(parts[2])
+            if not 1 <= n <= len(items):
+                self._notice(f"{n}번 알림이 없어요. 알림은 {len(items)}개예요. '/알림'으로 목록을 볼 수 있어요.")
+                return ""
+            return f"/reminders cancel {items[n - 1].id}"
+        return f"/reminders cancel {parts[2]}"
+
+    def _refresh_commands(self) -> None:
+        """입력창의 '/' 자동완성 목록 (개발자 모드에 따라)."""
+        dev = self.settings.general.dev_mode
+        self.window.set_commands(command_catalog.completions(dev), command_catalog.needs_args(dev))
 
     def _show_dialog(self, title: str, text: str) -> None:
         box = QMessageBox(QMessageBox.Icon.NoIcon, f"방부 {title}", text, QMessageBox.StandardButton.Ok, self.window)
@@ -1041,9 +1103,10 @@ class BangbooApp(QObject):
         self.window.show()
         self.window.raise_()
         if len(texts) == 1:
-            self._say(texts[0], "excited", alarm=True)
+            self._say(texts[0], "excited", alarm=True, remark="주인이 맞춰 둔 알림 시각이 되어서 알려 줌")
         else:
-            self._say(f"알림이 {len(texts)}개 있어요! " + " / ".join(d.reminder.message for d in due), "excited", alarm=True)
+            self._say(f"알림이 {len(texts)}개 있어요! " + " / ".join(d.reminder.message for d in due), "excited",
+                      alarm=True, remark="주인이 맞춰 둔 알림 시각이 되어서 알려 줌")
 
     def _current_state(self):
         """트리거가 볼 지금 상태 (흐른 시간을 반영해서)."""
@@ -1062,8 +1125,9 @@ class BangbooApp(QObject):
                 self.window.show()        # 긴급하면 숨어 있다가도 나옴
             else:
                 self.tray.showMessage(self.core.profile.name, text)   # 아니면 트레이 알림만
+                self.core.note_remark(text, notice.reason or "먼저 알림을 보냄 (트레이 알림)")
                 return
-        self._say(text, notice.emotion)
+        self._say(text, notice.emotion, remark=notice.reason or "먼저 알림을 보냄")
 
     def _save_cleanup(self, cleanup) -> None:
         self.settings.cleanup = cleanup

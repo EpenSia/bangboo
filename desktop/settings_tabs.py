@@ -1621,6 +1621,10 @@ class GeneralTab(QWidget):
         self.web_search.setToolTip("검색 1번에 약 $0.01 (1,000번에 $10, 토큰 요금은 따로). 대답 한 번에 최대 3번까지 찾아요.\n"
                                    "검색어는 Anthropic을 통해 검색 서비스로 전달돼요. 끄면 검색 화면을 띄워 주기만 해요.")
         form.addRow("인터넷 검색", self.web_search)
+        self.dev_mode = QCheckBox("시험용 명령 쓰기 (/notice, /energy, /debug, /state)")
+        self.dev_mode.setToolTip("입력창에 '/'를 쳤을 때 시험용 명령도 목록에 보여 주고 실행해요.\n"
+                                 "평소에는 꺼 두어도 쓰는 데 지장이 없어요.")
+        form.addRow("개발자 모드", self.dev_mode)
 
         layout = QVBoxLayout(self)
         layout.addLayout(form)
@@ -1640,6 +1644,7 @@ class GeneralTab(QWidget):
         self.screen.activated.connect(self._save)
         self.web.activated.connect(self._save)
         self.web_search.toggled.connect(self._save)
+        self.dev_mode.toggled.connect(self._save)
         self.theme.activated.connect(self._save)
         for t in (self.quiet_start, self.quiet_end):
             t.editingFinished.connect(self._save)
@@ -1670,6 +1675,9 @@ class GeneralTab(QWidget):
         self.screen.setCurrentIndex(max(0, self.screen.findData(g.screen_permission)))
         self.web.setCurrentIndex(max(0, self.web.findData(g.web_permission)))
         self.web_search.setChecked(g.web_search)
+        self.dev_mode.blockSignals(True)
+        self.dev_mode.setChecked(g.dev_mode)
+        self.dev_mode.blockSignals(False)
         self.theme.setCurrentIndex(max(0, self.theme.findData(g.theme)))
         self._refresh_usage()
 
@@ -1696,6 +1704,7 @@ class GeneralTab(QWidget):
         g.screen_permission = self.screen.currentData() or "approve"
         g.web_permission = self.web.currentData() or "approve"
         g.web_search = self.web_search.isChecked()
+        g.dev_mode = self.dev_mode.isChecked()
         g.theme = self.theme.currentData() or "retro"
         if g.to_dict() == previous:
             return
@@ -2204,12 +2213,65 @@ class McpTab(QWidget):
         layout.addWidget(self.list)
         layout.addLayout(buttons)
         layout.addWidget(self.detail)
+
+        # 반대 방향: 다른 AI 앱이 방부의 문서 검색을 쓰게 (방부 MCP 서버)
+        serve_title = QLabel("<b>다른 AI 앱에서 방부 쓰기</b>")
+        serve_note = QLabel(
+            "Claude Desktop·Claude Code 같은 AI 앱이 방부가 색인해 둔 문서를 찾아 읽을 수 있게 해요. "
+            "읽기만 하는 도구 4개(문서 검색·문서 목록·문서 읽기·알림 목록)만 내주고, "
+            "찾은 내용은 그 AI 앱을 거쳐 해당 회사(예: Anthropic)로 전달돼요.")
+        serve_note.setWordWrap(True)
+        serve_note.setStyleSheet(f"color:{theme.current().quiet}")
+        serve_buttons = QHBoxLayout()
+        for text, slot in (("Claude Desktop에 추가", self._register_claude_desktop),
+                           ("설정 문구 복사", self._copy_server_config),
+                           ("Claude Code 명령 복사", self._copy_claude_code)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            serve_buttons.addWidget(b)
+        serve_buttons.addStretch()
+        layout.addSpacing(12)
+        layout.addWidget(serve_title)
+        layout.addWidget(serve_note)
+        layout.addLayout(serve_buttons)
         layout.addStretch()
         self.refresh()
 
     def showEvent(self, event) -> None:
         self.refresh()
         super().showEvent(event)
+
+    def _register_claude_desktop(self) -> None:
+        from logic_core.mcp import claude_desktop_config_path
+        from logic_core.mcp_server import register_in_claude_desktop
+        path = claude_desktop_config_path()
+        if not self.settings.rag.enabled or not self.settings.rag.folders:
+            QMessageBox.information(self, "방부", "먼저 '문서 검색' 탭에서 문서 폴더를 등록해 주세요. "
+                                                  "방부 서버는 그 색인을 다른 AI 앱에 내줘요.")
+        answer = QMessageBox.question(
+            self, "방부", f"Claude Desktop 설정 파일에 방부 서버를 추가할까요?\n\n{path}\n\n"
+                          "다른 서버 설정은 그대로 두고, 바꾸기 전 파일은 .bak으로 남겨 둬요.\n\n"
+                          "Claude Desktop이 켜져 있으면 먼저 트레이에서 완전히 종료해 주세요. "
+                          "켜진 채로 두면 Claude가 설정을 다시 저장하면서 방금 넣은 내용을 덮어쓸 수 있어요.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            path, existed = register_in_claude_desktop(path)
+        except (ValueError, OSError) as e:
+            QMessageBox.warning(self, "방부", str(e))
+            return
+        QMessageBox.information(self, "방부", ("이미 있던 방부 서버 설정을 새로 고쳤어요." if existed else "방부 서버를 추가했어요.")
+                                + "\nClaude Desktop을 완전히 껐다 켜면(트레이에서 종료) 도구 목록에 'bangboo'가 보여요.")
+
+    def _copy_server_config(self) -> None:
+        from logic_core.mcp_server import config_snippet
+        QGuiApplication.clipboard().setText(config_snippet())
+        QMessageBox.information(self, "방부", "MCP 설정 문구를 복사했어요. Cursor 등 다른 앱의 MCP 설정에 붙여 넣으세요.")
+
+    def _copy_claude_code(self) -> None:
+        from logic_core.mcp_server import claude_code_command
+        QGuiApplication.clipboard().setText(claude_code_command())
+        QMessageBox.information(self, "방부", "명령을 복사했어요. 터미널에 붙여 넣어 실행하면 Claude Code에 방부가 등록돼요.")
 
     def refresh(self) -> None:
         row = self.list.currentRow()
