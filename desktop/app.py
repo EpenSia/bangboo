@@ -1033,7 +1033,10 @@ class BangbooApp(QObject):
 
     def open_chat_log(self) -> None:
         if self.chatlog_window is None:
-            self.chatlog_window = ChatLogWindow(self.chatlog, lambda: self.core.profile.name)
+            self.chatlog_window = ChatLogWindow(self.chatlog, lambda: self.core.profile.name, self.window.history)
+            self.chatlog_window.message_sent.connect(self._on_message)        # 여기서 보낸 말도 똑같이 처리
+            self.window.busy_changed.connect(self.chatlog_window.set_busy)
+            self.chatlog_window.set_busy(self.window.busy)
         self.chatlog_window.show()
         self.chatlog_window.raise_()
         self.chatlog_window.activateWindow()

@@ -403,3 +403,32 @@ def fit_bubble(text: str, limit: int = BUBBLE_MAX_CHARS, has_sources: bool = Fal
         head = head[:cut + 1]
     hint = "(전체·출처는 대화 기록에서 볼 수 있어요)" if has_sources else "(전체는 대화 기록에서 볼 수 있어요)"
     return head.rstrip() + " …\n" + hint
+
+
+# ── 대화 기록 창의 여러 줄 입력칸 ──────────────────────────
+COMPOSE_MIN_LINES = 2
+COMPOSE_MAX_LINES = 8          # 이보다 길면 칸은 그대로, 안에서 스크롤
+COMPOSE_PLACEHOLDER = "여기서도 말 걸 수 있어요 · Enter 보내기 · Shift+Enter 줄바꿈 (↑↓ 기록)"
+
+
+def compose_height(lines: int, line_px: int, padding_px: int,
+                   min_lines: int = COMPOSE_MIN_LINES, max_lines: int = COMPOSE_MAX_LINES) -> int:
+    """입력칸 높이: 쓴 줄 수만큼 자라되 min~max 줄 사이로."""
+    shown = min(max(lines, min_lines), max_lines)
+    return shown * line_px + padding_px
+
+
+def compose_history_key(text: str, cursor: int, up: bool) -> bool:
+    """↑/↓로 예전 입력을 불러와도 되는지. 여러 줄을 쓰는 중엔 첫 줄에서 ↑, 마지막 줄에서 ↓일 때만
+    (그 밖엔 줄 사이를 움직이는 평소 동작)."""
+    cursor = max(0, min(cursor, len(text)))
+    if up:
+        return "\n" not in text[:cursor]
+    return "\n" not in text[cursor:]
+
+
+def compose_outgoing(text: str) -> str:
+    """보낼 글 다듬기: 앞뒤 빈칸·빈 줄을 떼고, 줄 끝 공백을 지우고, 빈 줄은 두 개까지만."""
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace(" ", "\n").replace(" ", "\n").split("\n")]
+    out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
+    return out.strip()

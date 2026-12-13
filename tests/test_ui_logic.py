@@ -139,3 +139,30 @@ def test_mcp_tab_intents():
     from desktop.ui_logic import TAB_MCP, settings_target
     for text in ("/mcp", "MCP 설정 열어줘", "mcp 설정 켜줘"):
         assert settings_target(text) == TAB_MCP, text
+
+
+def test_compose_height_grows_between_min_and_max():
+    from desktop.ui_logic import compose_height, COMPOSE_MIN_LINES, COMPOSE_MAX_LINES
+    assert compose_height(1, 20, 10) == COMPOSE_MIN_LINES * 20 + 10
+    assert compose_height(5, 20, 10) == 5 * 20 + 10
+    assert compose_height(50, 20, 10) == COMPOSE_MAX_LINES * 20 + 10
+
+
+def test_compose_history_key_only_at_edges():
+    from desktop.ui_logic import compose_history_key
+    assert compose_history_key("", 0, up=True) and compose_history_key("", 0, up=False)
+    assert compose_history_key("한 줄", 2, up=True) and compose_history_key("한 줄", 2, up=False)
+    text = "첫 줄\n둘째 줄\n셋째 줄"
+    assert compose_history_key(text, 1, up=True)           # 첫 줄에서 ↑ → 기록
+    assert not compose_history_key(text, 1, up=False)      # 첫 줄에서 ↓ → 다음 줄로
+    assert not compose_history_key(text, 6, up=True)       # 가운데 줄에서 ↑ → 윗줄로
+    assert compose_history_key(text, len(text), up=False)  # 마지막 줄에서 ↓ → 기록
+    assert compose_history_key(text, 999, up=False)
+
+
+def test_compose_outgoing_trims_and_keeps_line_breaks():
+    from desktop.ui_logic import compose_outgoing
+    assert compose_outgoing("  \n안녕   \n\n\n\n\n방부야 \n ") == "안녕\n\n방부야"
+    assert compose_outgoing("a\r\nb c d") == "a\nb\nc\nd"
+    assert compose_outgoing("   \n  ") == ""
+    assert compose_outgoing("/help") == "/help"

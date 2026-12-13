@@ -14,9 +14,12 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Protocol
+
+from logic_core.logs import get_logger
 
 MODELS = {
     "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2": "기본 (약 220MB, 빠름)",
@@ -26,6 +29,8 @@ MODELS = {
 DEFAULT_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 MODEL_DIR = Path("data/embed_models")
 BATCH = 32
+LOAD_ATTEMPTS = 3                 # 모델 불러오기 재시도 횟수 (일시적 충돌 대비)
+LOAD_RETRY_SECONDS = 3
 SAVE_EVERY = 20            # 이만큼 묶음마다 중간 저장 (도중에 꺼져도 다시 처음부터 하지 않게)
 TOP_N = 50                 # 섞기 전에 의미 검색에서 가져올 후보 수
 
@@ -67,11 +72,20 @@ class FastEmbedder:
             except ImportError as e:
                 raise SemanticError("의미 검색을 쓰려면 fastembed 패키지가 필요해요 (pip install fastembed).") from e
             self.model_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                self._model = TextEmbedding(self.model_name, cache_dir=str(self.model_dir))
-            except Exception as e:   # 내려받기 실패, 모르는 모델 등
-                raise SemanticError(f"의미 검색 모델을 준비하지 못했어요 ({type(e).__name__}). "
-                                    "처음 한 번은 인터넷이 필요해요.") from e
+            last: Exception | None = None
+            for attempt in range(LOAD_ATTEMPTS):
+                try:
+                    self._model = TextEmbedding(self.model_name, cache_dir=str(self.model_dir))
+                    return
+                except Exception as e:   # 내려받기 실패, 모르는 모델, 다른 프로세스가 같은 모델을 동시에 여는 중 등
+                    last = e
+                    get_logger("rag").warning("의미 검색 모델 불러오기 실패 (%d/%d): %s: %s",
+                                              attempt + 1, LOAD_ATTEMPTS, type(e).__name__, e,
+                                              exc_info=attempt == LOAD_ATTEMPTS - 1)
+                    if attempt < LOAD_ATTEMPTS - 1:
+                        time.sleep(LOAD_RETRY_SECONDS)   # 방부 MCP 서버 등이 같은 폴더를 쓰는 중이면 잠시 뒤엔 됨
+            raise SemanticError(f"의미 검색 모델을 준비하지 못했어요 ({type(last).__name__}). "
+                                "처음 한 번은 인터넷이 필요해요.") from last
 
     def _embed(self, texts: list[str]):
         import numpy as np

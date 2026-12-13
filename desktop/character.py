@@ -120,6 +120,7 @@ def load_movie(path: Path, size: int) -> QMovie:
 
 class CharacterWindow(QWidget):
     message_sent = Signal(str)
+    busy_changed = Signal(bool)   # 대화 기록 창의 입력칸도 같이 막고 풀게
     menu_requested = Signal(QPoint)
 
     def __init__(self, prefs_path: str | Path = "data/ui.json"):
@@ -327,6 +328,7 @@ class CharacterWindow(QWidget):
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.input.setEnabled(not busy)
+        self.busy_changed.emit(busy)
         if not busy:
             self.input.setFocus()
 

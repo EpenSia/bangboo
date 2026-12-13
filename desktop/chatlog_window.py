@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QTextCursor
 from PySide6.QtWidgets import (
-    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTextBrowser, QVBoxLayout, QWidget,
+    QCheckBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from desktop import theme
 from desktop.theme_apply import hazard_strip
+from desktop.ui_logic import COMPOSE_PLACEHOLDER, InputHistory, compose_height, compose_history_key, compose_outgoing
 from logic_core.chatlog import ChatLog, LogEntry
 
 HIDDEN_WHEN_SIMPLE = {"tool", "approval"}
@@ -20,8 +21,56 @@ class _Relay(QObject):
     added = Signal(object)
 
 
+class ComposeBox(QPlainTextEdit):
+    """여러 줄 입력칸: Enter 보내기, Shift+Enter 줄바꿈, 첫/마지막 줄에서 ↑↓는 예전 입력. 쓴 만큼 높이가 자람."""
+
+    submit_requested = Signal()
+
+    def __init__(self, history: InputHistory | None):
+        super().__init__()
+        self.history = history
+        self.setPlaceholderText(COMPOSE_PLACEHOLDER)
+        self.setTabChangesFocus(True)                   # Tab은 '보내기' 버튼으로
+        self.setLineWrapMode(QPlainTextEdit.LineWrapMode.WidgetWidth)
+        self.document().contentsChanged.connect(self._fit)
+        self._fit()
+
+    def _fit(self) -> None:
+        # 일반 글 문서는 높이를 '줄 수'로 알려 줌 (자동 줄바꿈된 줄까지 셈)
+        lines = max(int(self.document().size().height()), self.document().blockCount())
+        margins = self.contentsMargins()
+        padding = margins.top() + margins.bottom() + int(self.document().documentMargin() * 2) + 2
+        self.setFixedHeight(compose_height(lines, self.fontMetrics().lineSpacing(), padding))
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._fit()                                     # 창 폭이 바뀌면 줄바꿈 수도 바뀜
+
+    def _set_text(self, text: str) -> None:
+        self.setPlainText(text)
+        self.moveCursor(QTextCursor.MoveOperation.End)
+
+    def keyPressEvent(self, event) -> None:
+        key, mods = event.key(), event.modifiers()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if mods & Qt.KeyboardModifier.ShiftModifier:
+                self.insertPlainText("\n")             # 소프트 줄바꿈(U+2028) 대신 진짜 줄바꿈
+            else:
+                self.submit_requested.emit()
+            return
+        if self.history is not None and key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and not mods:
+            up = key == Qt.Key.Key_Up
+            if compose_history_key(self.toPlainText(), self.textCursor().position(), up):
+                text = self.toPlainText()
+                self._set_text(self.history.previous(text) if up else self.history.next(text))
+                return
+        super().keyPressEvent(event)
+
+
 class ChatLogWindow(QWidget):
-    def __init__(self, log: ChatLog, name: callable):
+    message_sent = Signal(str)   # 아래 입력칸에서 보낸 말 (방부 대화창에서 보낸 것과 똑같이 처리)
+
+    def __init__(self, log: ChatLog, name: callable, history: InputHistory | None = None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         self.setObjectName("ChatLogWindow")
         self.log = log
@@ -56,16 +105,46 @@ class ChatLogWindow(QWidget):
         bottom.addWidget(copy)
         bottom.addWidget(clear)
 
+        self.busy = False
+        self.compose = ComposeBox(history)
+        self.compose.submit_requested.connect(self._send)
+        self.send_button = QPushButton("보내기")
+        self.send_button.clicked.connect(self._send)
+        compose_row = QHBoxLayout()
+        compose_row.addWidget(self.compose, 1)
+        compose_row.addWidget(self.send_button, 0, Qt.AlignmentFlag.AlignBottom)
+
         layout = QVBoxLayout(self)
         layout.addWidget(self.hazard)
         layout.addLayout(top)
         layout.addWidget(self.view, 1)
+        layout.addLayout(compose_row)
         layout.addLayout(bottom)
 
         self._relay = _Relay(self)
         self._relay.added.connect(self._on_added)
         log.listeners.append(self._relay.added.emit)
         self.render()
+
+    def set_busy(self, busy: bool) -> None:
+        """방부가 대답을 만드는 중이면 보내기만 막음 (쓰는 건 계속 가능)."""
+        self.busy = busy
+        self.send_button.setEnabled(not busy)
+        self.send_button.setText("생각 중…" if busy else "보내기")
+
+    def _send(self) -> None:
+        text = compose_outgoing(self.compose.toPlainText())
+        if not text:
+            return
+        if self.busy:
+            self.info.setText("방부가 앞의 말에 대답하는 중이에요. 끝나면 보내 주세요 (쓴 글은 그대로 있어요).")
+            return
+        if self.compose.history is not None:
+            self.compose.history.add(text)
+        self.compose.clear()
+        if self.search.text():                 # 찾기 중이면 방금 보낸 말이 안 보이니 풀어 줌
+            self.search.clear()
+        self.message_sent.emit(text)
 
     def _visible(self, e: LogEntry) -> bool:
         if not self.detail.isChecked() and e.kind in HIDDEN_WHEN_SIMPLE:
@@ -120,4 +199,5 @@ class ChatLogWindow(QWidget):
         self.hazard.setVisible(theme.current().id == "retro")
         self.info.setStyleSheet(f"color:{theme.current().quiet}")
         self.render()
+        self.compose.setFocus()
         super().showEvent(event)

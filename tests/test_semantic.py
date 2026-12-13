@@ -214,3 +214,39 @@ def test_stuck_meaning_search_does_not_block_answer(setup, monkeypatch):
     out = tool.func({"query": "서버 배포"})
     assert out["검색 방식"] == "낱말" and len(calls) == 1          # 한 번 멈췄으면 이번 실행 동안은 기다리지 않음
     release.set()
+
+
+def test_model_load_retries_after_transient_error(tmp_path, monkeypatch):
+    """다른 프로세스(방부 MCP 서버 등)가 같은 모델을 동시에 여는 중이면 잠깐 실패할 수 있음 → 다시 시도."""
+    import sys
+    import types
+    from logic_core.rag import semantic as sem
+    calls = []
+
+    class FlakyTextEmbedding:
+        def __init__(self, name, cache_dir):
+            calls.append(name)
+            if len(calls) == 1:
+                raise AttributeError("'NoneType' object has no attribute 'get'")
+
+    monkeypatch.setitem(sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=FlakyTextEmbedding))
+    monkeypatch.setattr(sem, "LOAD_RETRY_SECONDS", 0)
+    e = sem.FastEmbedder("some-model", tmp_path)
+    e.load()
+    assert len(calls) == 2 and e._model is not None
+
+
+def test_model_load_gives_up_with_friendly_error(tmp_path, monkeypatch):
+    import sys
+    import types
+    import pytest
+    from logic_core.rag import semantic as sem
+
+    class Broken:
+        def __init__(self, name, cache_dir):
+            raise AttributeError("boom")
+
+    monkeypatch.setitem(sys.modules, "fastembed", types.SimpleNamespace(TextEmbedding=Broken))
+    monkeypatch.setattr(sem, "LOAD_RETRY_SECONDS", 0)
+    with pytest.raises(sem.SemanticError, match="AttributeError"):
+        sem.FastEmbedder("some-model", tmp_path).load()
