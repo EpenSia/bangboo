@@ -27,3 +27,16 @@ def test_real_checks_cover_new_features():
     names = " ".join(c.name for c in CHECKS)
     for word in ("anthropic", "keyring", "QtMultimedia", "faster-whisper", "VAD", "fastembed", "onnxruntime", "edge-tts", "Pillow", "pypdf", "olefile"):
         assert word in names
+
+
+def test_report_file_has_bom_for_powershell5(tmp_path, monkeypatch):
+    """PowerShell 5의 Get-Content는 BOM이 없으면 UTF-8을 CP949로 읽어 한글이 깨짐."""
+    import logic_core.selftest as st
+    monkeypatch.setattr(st, "run_checks", lambda: [], raising=False)
+    out = tmp_path / "report.txt"
+    try:
+        st.main(str(out))
+    except SystemExit:
+        pass
+    assert out.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert "점검" in out.read_text(encoding="utf-8-sig")

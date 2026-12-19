@@ -376,3 +376,24 @@ def test_single_approval_still_uses_approver(tmp_path):
 def test_tool_rules_say_list_window_is_the_plan_check():
     from logic_core.core import TOOL_RULES
     assert "목록 창이 곧 계획 확인" in TOOL_RULES and "말로 먼저 계획을 묻지 말고" in TOOL_RULES
+
+
+def test_truncated_last_tool_call_is_not_run(tmp_path):
+    from logic_core.core import TRUNCATED_TEXT, BatchAnswer
+    done, asked = [], []
+    first = batch_calls(("move", {"f": "a"}), ("move", {"f": "b"}), ("move", {"f": "c"}))
+    first.stop_reason = "max_tokens"                    # 길이 한도에 걸려 마지막 호출이 잘림
+    llm = FakeLLM(first, answer())
+    core = LogicCore(llm, data_dir=tmp_path, tools=move_registry(done),
+                     batch_approver=lambda texts: asked.append(texts) or BatchAnswer([True] * len(texts)))
+    reply = core.talk("정리해줘", now=NOW)
+    assert asked == [["a 옮기기", "b 옮기기"]] and done == ["a", "b"]     # 잘린 c는 목록에도 실행에도 없음
+    results = llm.calls[1]["messages"][-1]["content"]
+    assert [r["tool_use_id"] for r in results] == ["c0", "c1", "c2"]      # 모든 tool_use에 결과는 돌려줌
+    assert results[2]["content"] == TRUNCATED_TEXT and results[2]["is_error"]
+    assert reply.tools_used[-1]["ok"] is False
+
+
+def test_default_answer_limit_fits_big_batches():
+    from logic_core.core import DEFAULT_MAX_TOKENS
+    assert DEFAULT_MAX_TOKENS >= 4096

@@ -147,7 +147,7 @@ def main(out: str | None = None) -> int:
     from logic_core.version import __version__
     text, code = report(run_checks(), __version__)
     if out:
-        Path(out).write_text(text, encoding="utf-8")
+        Path(out).write_text(text, encoding="utf-8-sig")   # BOM: PowerShell 5의 Get-Content가 인코딩 없이도 한글을 읽게
     else:
         try:
             print(text)

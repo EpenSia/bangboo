@@ -45,7 +45,7 @@ TOOL_RULES = """도구 사용 규칙:
 - 할 수 없는 일(도구가 없는 일)은 할 수 있는 척하지 않는다.
 - 파일 여러 개를 옮기거나 폴더를 만드는 것처럼 허락이 필요한 일을 여러 번 해야 하면, 한 번의 답에 도구 호출을 모두 담아 보낸다.
   주인은 그 목록을 한 번에 보고 고른다. 함께 보낸 호출은 적은 순서대로 실행되니 폴더 만들기를 옮기기보다 앞에 둔다.
-  주인이 목록에서 뺀 항목은 다시 시도하지 않는다.
+  주인이 목록에서 뺀 항목은 다시 시도하지 않는다. 한 번의 답에는 20개 정도까지만 담고, 남으면 다음 답에서 이어서 보낸다.
   이 목록 창이 곧 계획 확인이다. 그래서 '폴더 정리해줘'처럼 여러 파일을 옮기거나 만드는 부탁은 말로 먼저 계획을 묻지 말고,
   알맞게 나눈 계획대로 도구 호출을 묶어 바로 보낸다 (주인이 목록에서 고른다). 대답에서는 무엇을 했고 무엇을 뺐는지 짧게 말한다.
   다만 지우기·덮어쓰기처럼 되돌리기 어려운 일이 섞이거나, 주인이 원하는 결과를 정말 짐작할 수 없을 때만 먼저 묻는다.
@@ -125,6 +125,7 @@ def system_blocks(system: str) -> list[dict] | str:
 SOURCES_FALLBACK = 4             # 인용 표시가 없을 때 보여 줄 검색 결과 수
 WEB_SEARCH_MAX_USES = 3          # 한 번 대답할 때 웹 검색 최대 횟수 (1번 = $0.01)
 SEARCH_MAX_TOKENS = 2400         # 웹 검색을 켠 호출의 답 길이 한도
+DEFAULT_MAX_TOKENS = 4096        # 한 번의 답 길이 한도. 파일 수십 개를 옮기는 도구 호출 묶음이 잘리지 않게 (쓴 만큼만 비용)
 
 
 def web_search_tool(domains: list[str] | None = None) -> dict:
@@ -237,7 +238,7 @@ class AnthropicLLM:
     모델: 설정 창 '일반' 탭 → 없으면 BANGBOO_MODEL 환경변수 → 없으면 Sonnet 5.5
     on_usage: 호출할 때마다 (모델, Usage)를 넘겨 사용량을 쌓는다."""
 
-    def __init__(self, model: str | None = None, max_tokens: int = 1200, api_key: str | None = None,
+    def __init__(self, model: str | None = None, max_tokens: int = DEFAULT_MAX_TOKENS, api_key: str | None = None,
                  doc_model: str | None = None, on_usage: Callable | None = None,
                  web_search: Callable[[], bool] | None = None,
                  search_domains: Callable[[], list[str]] | None = None,
@@ -437,6 +438,8 @@ def remarks_prompt(remarks: list[Remark], now: datetime) -> str:
 
 
 # ── 한 번에 여러 개 허락받기 ─────────────────────────────────
+TRUNCATED_TEXT = ("답이 길이 한도에 걸려 이 요청이 중간에 잘렸어요. 인자가 빠졌을 수 있어 실행하지 않았어요. "
+                  "남은 작업은 다음 답에서 다시 보내세요.")
 BATCH_ALLOWED_NOTE = "(주인이 허락 목록 창에서 이 항목을 확인하고 허락했어요.)"
 EXCLUDED_TEXT = "주인이 목록에서 이 항목은 빼라고 해서 실행하지 않았어요. 다시 시도하지 마세요."
 
@@ -510,8 +513,12 @@ class LogicCore:
 
             messages.append({"role": "assistant", "content": history_blocks(resp.content) or resp.content})
             results = []
-            decided = self._decide_batch(resp.tool_calls)
-            for call in resp.tool_calls:
+            calls = list(resp.tool_calls)
+            cut = None
+            if resp.stop_reason == "max_tokens":     # 답 길이 한도에 걸림: 마지막 호출은 인자가 잘렸을 수 있어 실행하지 않음
+                cut = calls.pop()
+            decided = self._decide_batch(calls)
+            for call in calls:
                 if call.id in decided:
                     ok = decided[call.id]
                     if not ok:
@@ -532,6 +539,9 @@ class LogicCore:
                     "type": "tool_result", "tool_use_id": call.id,
                     "content": content, "is_error": r.is_error,
                 })
+            if cut is not None:
+                used.append({"name": cut.name, "input": cut.input, "ok": False, "result": TRUNCATED_TEXT})
+                results.append({"type": "tool_result", "tool_use_id": cut.id, "content": TRUNCATED_TEXT, "is_error": True})
             messages.append({"role": "user", "content": results})
         return resp, used   # 도달하지 않음 (마지막 라운드는 도구 금지)
 
