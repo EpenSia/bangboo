@@ -7,3 +7,5 @@ edge-tts
 faster-whisper
 fastembed
 pillow
+pypdf
+olefile

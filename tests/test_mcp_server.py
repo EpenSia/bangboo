@@ -23,7 +23,7 @@ def make_home(tmp_path: Path, enabled: bool = True) -> tuple[Path, Path]:
     (home / "config").mkdir(parents=True)
     docs.mkdir()
     (docs / "회의록_1205.md").write_text(
-        "# 12월 5일 회의\n참석: 김, 이\n\n결정: 배포는 12월 20일 금요일 오후 3시\n담당: 김성준\n", encoding="utf-8")
+        "# 12월 5일 회의\n참석: 김, 이\n\n결정: 배포는 12월 20일 금요일 오후 3시\n담당: 홍길동\n", encoding="utf-8")
     (docs / "메모.txt").write_text("\n".join(f"{i}번째 줄 메모" for i in range(1, 501)), encoding="utf-8")
     (docs / ".env").write_text("API_KEY=secret-value\n", encoding="utf-8")
     settings = {"rag": {"enabled": enabled, "folders": [str(docs)], "semantic": False}}

@@ -432,3 +432,82 @@ def compose_outgoing(text: str) -> str:
     lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace(" ", "\n").replace(" ", "\n").split("\n")]
     out = re.sub(r"\n{3,}", "\n\n", "\n".join(lines))
     return out.strip()
+
+
+# ── 끌어다 놓은 파일 표시 ──────────────────────────────────
+ATTACH_NAME_MAX = 24
+
+
+def attach_label(names: list[str]) -> str:
+    """'📎 회의록.pdf 외 2개'. 없으면 빈 글."""
+    if not names:
+        return ""
+    first = names[0] if len(names[0]) <= ATTACH_NAME_MAX else names[0][:ATTACH_NAME_MAX - 1] + "…"
+    return f"📎 {first}" + (f" 외 {len(names) - 1}개" if len(names) > 1 else "")
+
+
+def attach_placeholder(names: list[str], default: str, short: bool = False) -> str:
+    """파일을 붙였을 때 입력칸 안내 문구. short: 좁은 방부 대화창용."""
+    if not names:
+        return default
+    if short:
+        return f"{attach_label(names)} · 할 일 (빈 Enter: 요약)"
+    return f"{attach_label(names)} · 할 일을 말해 주세요 (빈 Enter: 요약 · 빈 칸에서 Backspace: 빼기)"
+
+
+def outgoing_text(text: str, has_attachments: bool) -> str | None:
+    """보낼 말. 파일만 붙이고 빈 칸으로 Enter를 치면 '' (앱이 기본 부탁 '요약'으로 바꿈), 둘 다 없으면 None."""
+    text = text.strip()
+    if text:
+        return text
+    return "" if has_attachments else None
+
+
+def qt_escape(text: str) -> str:
+    """Qt 서식 라벨에 넣을 글자: <, >, & 만 바꿈. (따옴표를 &#x27;로 바꾸면 Qt가 그 글자를 그대로 보여 줌)"""
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+# ── 한 번에 여러 개 허락받기: 목록 창에 보일 줄 ─────────────────
+_MCP_ACTION = re.compile(r"^MCP 서버 '(?P<server>[^']*)'의 '(?P<tool>[^']*)' 도구를 쓸게요 — (?P<args>.*)$", re.S)
+_MOVE_ARGS = re.compile(r"^source: (?P<src>.*), destination: (?P<dst>.*)$", re.S)
+_PATH_ARGS = re.compile(r"^path: (?P<path>.*)$", re.S)
+_WIN_PATH = re.compile(r"^[A-Za-z]:\\")
+ACTION_NAMES = {"move_file": "옮기기", "create_directory": "폴더 만들기", "write_file": "파일 쓰기",
+                "edit_file": "파일 고치기", "copy_file": "복사하기"}
+MOVE_ARROW = "  →  "
+
+
+def approval_rows(texts: list[str]) -> tuple[str, list[tuple[str, str]]]:
+    """허락받을 문장들 → (기준 폴더, [(할 일, 대상)]). 경로는 기준 폴더 아래 부분만 보여 줘서 짧게."""
+    import ntpath
+    rows: list[tuple[str, str, list[str]]] = []
+    for text in texts:
+        m = _MCP_ACTION.match(text)
+        if not m:
+            rows.append(("", text, []))
+            continue
+        label, args = ACTION_NAMES.get(m["tool"], m["tool"]), m["args"].strip()
+        if mv := _MOVE_ARGS.match(args):
+            rows.append((label, "", [mv["src"].strip(), mv["dst"].strip()]))
+        elif (p := _PATH_ARGS.match(args)) and "," not in p["path"]:
+            rows.append((label, "", [p["path"].strip()]))
+        else:
+            rows.append((label, args, []))
+    paths = [p for _l, _d, ps in rows for p in ps if _WIN_PATH.match(p)]
+    root = ""
+    if len(paths) >= 2:
+        try:
+            root = ntpath.commonpath(paths)
+        except ValueError:          # 드라이브가 섞임
+            root = ""
+        if len(root) <= 3:          # 'C:\' 처럼 너무 짧으면 줄여도 소용없음
+            root = ""
+
+    def short(p: str) -> str:
+        if root and p.lower().startswith(root.lower() + "\\"):
+            return p[len(root) + 1:]
+        return p
+
+    out = [(label, detail if not ps else MOVE_ARROW.join(short(p) for p in ps)) for label, detail, ps in rows]
+    return root, out

@@ -25,5 +25,5 @@ def test_required_missing():
 def test_real_checks_cover_new_features():
     from logic_core.selftest import CHECKS
     names = " ".join(c.name for c in CHECKS)
-    for word in ("anthropic", "keyring", "QtMultimedia", "faster-whisper", "VAD", "fastembed", "onnxruntime", "edge-tts", "Pillow"):
+    for word in ("anthropic", "keyring", "QtMultimedia", "faster-whisper", "VAD", "fastembed", "onnxruntime", "edge-tts", "Pillow", "pypdf", "olefile"):
         assert word in names

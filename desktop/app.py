@@ -19,9 +19,11 @@ from datetime import date, datetime
 from dotenv import load_dotenv
 from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QInputDialog, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QMessageBox, QSystemTrayIcon
 
 from desktop.character import CharacterWindow, load_pixmap
+from desktop.approval_dialog import BatchApprovalDialog
+from desktop.mcp_wizard import ConnectWizard, TokenDialog
 from desktop import command_catalog
 from desktop.fullscreen import idle_seconds, is_fullscreen_app_active
 from desktop.appearance import AppearanceStore
@@ -82,9 +84,19 @@ from logic_core.version import __version__
 log = get_logger("app")
 from logic_core.speech import make_speech
 from logic_core.listen import WakeController, WhisperTranscriber, prompt_hint
-from logic_core.mcp import McpManager, SecretStore
+from logic_core.mcp import McpManager, SecretStore, ServerStatus
 from logic_core.browser import make_current_page_tool
+from logic_core.attachments import (
+    DEFAULT_REQUEST as DEFAULT_ATTACH_REQUEST, accepted_paths, merge_folders, split_folders,
+)
+from logic_core.abilities.connect import make_suggest_connection_tool
 from logic_core.chatlog import ChatLog
+from logic_core.mcp_presets import (
+    add_folder as add_config_folder, ask_phrase, config_folders, configured as configured_preset, find as find_preset,
+    guess_folder, preset_for_config, same_path,
+)
+
+TOKEN_OFFER = "__token__"     # 대답 뒤 '새 토큰 넣기'를 물어볼 때 (_pending_offer의 첫 칸)
 from logic_core.play import SNACKS, PlayBook
 from logic_core.imports import preload
 from logic_core.anniversary import AnniversaryTrigger
@@ -137,9 +149,11 @@ class MissingKeyLLM:
 class BangbooApp(QObject):
     """QObject로 만들어야 다른 스레드에서 온 시그널이 UI 스레드에서 처리된다."""
 
-    talk_requested = Signal(str)       # → 작업자 스레드의 TalkWorker.run
+    talk_requested = Signal(str, object)   # (말, 붙인 파일 경로들) → 작업자 스레드의 TalkWorker.run
     settings_requested = Signal(str)   # 작업자 스레드(open_settings 도구) → UI 스레드 (열 탭 이름)
     mcp_status_changed = Signal()      # MCP 연결 스레드 → UI 스레드 (설정 탭 새로고침)
+    mcp_problem = Signal(str, str, str)       # 작업자 스레드(MCP 도구 오류) → UI: (서버, 'auth'|'folder', 경로)
+    connection_offer = Signal(str, str, bool)   # 작업자 스레드(suggest_connection) → UI: (프리셋, 이유, 이어서 할지)
     focus_changed = Signal()           # 작업자 스레드(focus_mode 도구) → UI 스레드 (표시·방해 금지 맞추기)
     memory_changed = Signal()          # 작업자 스레드(forget_memory 도구) → UI 스레드 (기억 탭 새로고침)
 
@@ -151,6 +165,11 @@ class BangbooApp(QObject):
         self._quitting = False               # 작별 인사 중 (그동안 들어온 말은 받지 않음)
         self.chatlog = ChatLog()             # 대화 기록: 켜 있는 동안만 메모리에 (끄면 사라짐, 파일에 안 씀)
         self.chatlog_window: ChatLogWindow | None = None
+        self.pending_files: list[str] = []          # 끌어다 놓고 아직 보내지 않은 파일
+        self._last_request = ""                      # 마지막으로 Claude에게 보낸 말 (연결 뒤 이어서 하려고)
+        # 대답 뒤 물어볼 것: (프리셋 또는 TOKEN_OFFER, 이어서 할 말, 경로, 서버 이름)
+        self._pending_offer: tuple[str, str, str, str] | None = None
+        self._resume: tuple[str, str] | None = None          # 연결 중인 서버 이름, 연결되면 다시 보낼 말
         self.window = CharacterWindow()
         self.bridge = ApprovalBridge()
         self.store = KeyStore()
@@ -219,8 +238,13 @@ class BangbooApp(QObject):
         self.focus_changed.connect(self._sync_focus)
         # MCP 서버: 다른 프로그램의 도구 (연결은 켜고 조금 뒤 배경에서)
         self.mcp = McpManager(lambda: self.settings.mcp, tools, SecretStore(),
-                              on_change=self.mcp_status_changed.emit)
+                              on_change=self.mcp_status_changed.emit, on_problem=self.mcp_problem.emit)
+        self.mcp_problem.connect(self._on_mcp_problem)
         self.mcp_status_changed.connect(self._on_mcp_status)
+        # 막혔을 때 연결 제안: Claude가 "GitHub가 필요해요"를 알리면 대답 뒤 연결 창을 권함
+        tools.register(make_suggest_connection_tool(self.connection_offer.emit, self._configured_server_name,
+                                                    self._allowed_folders))
+        self.connection_offer.connect(self._on_connection_offer)
         if self.settings.mcp.servers:
             QTimer.singleShot(5_000, self.mcp.sync_in_background)
         if self.settings.rag.enabled:
@@ -231,7 +255,7 @@ class BangbooApp(QObject):
                                              lambda: self.settings.general.web_search))
         self.core = LogicCore(
             self._make_llm(key), tools=tools,
-            approver=self.bridge.approve, notifier=self.bridge.notify,
+            approver=self.bridge.approve, batch_approver=self.bridge.approve_many, notifier=self.bridge.notify,
             profile=self.settings.character,
         )
         self.core.search_scope = self.search_scope
@@ -247,14 +271,19 @@ class BangbooApp(QObject):
         self.worker = TalkWorker(self.core)
         self.worker.moveToThread(self.worker_thread)
         self.window.message_sent.connect(self._on_message)
+        self.window.files_dropped.connect(self._on_files_dropped)
+        self.window.attachments_cleared.connect(self._clear_attachments)
         self._refresh_commands()                 # '/'를 치면 뜨는 명령어 목록
         self.talk_requested.connect(self.worker.run)   # 스레드가 달라서 자동으로 큐 연결
         self.worker.finished.connect(self._on_reply)
         self.worker.failed.connect(self._on_error)
+        self.worker.attached.connect(self._on_attached)
+        self.worker.attach_failed.connect(self._on_attach_failed)
         self.worker_thread.start()
 
         self.bridge.ask.connect(self._ask_approval)
         self.bridge.ask_sites.connect(self._ask_sites)
+        self.bridge.ask_many.connect(self._ask_batch_approval)
         self.bridge.notice.connect(self._notice)
         self.settings_requested.connect(self.open_settings)
 
@@ -432,6 +461,8 @@ class BangbooApp(QObject):
             self.settings_dialog.hotkeys_editing.connect(self._on_hotkeys_editing)
             self.settings_dialog.mcp_changed.connect(self.mcp.sync_in_background)
             self.settings_dialog.mcp_reconnect_requested.connect(self._reconnect_mcp)
+            if self.settings_dialog.mcp_tab is not None:
+                self.settings_dialog.mcp_tab.easy_connect_requested.connect(self.open_connection_wizard)
             if self.settings_dialog.listen_tab is not None:
                 self.settings_dialog.listen_tab.set_status(self.listen_status)
             self.settings_dialog.tts_changed.connect(self._on_tts_changed)
@@ -527,6 +558,210 @@ class BangbooApp(QObject):
     def _on_mcp_status(self) -> None:
         if self.settings_dialog and self.settings_dialog.mcp_tab:
             self.settings_dialog.mcp_tab.refresh()
+        self._check_resume()
+
+    # ── 막혔을 때 연결 (쉬운 MCP 연결) ──────────────────────
+    def _configured_server_name(self, preset_id: str) -> str | None:
+        preset = find_preset(preset_id)
+        cfg = configured_preset(preset, self.settings.mcp.servers) if preset else None
+        return cfg.name if cfg else None
+
+    def _allowed_folders(self) -> list[str]:
+        preset = find_preset("folder")
+        cfg = configured_preset(preset, self.settings.mcp.servers) if preset else None
+        return config_folders(cfg) if cfg else []
+
+    @Slot(str, str, bool)
+    def _on_connection_offer(self, preset_id: str, reason: str, resume: bool) -> None:
+        if self._pending_offer and self._pending_offer[0] in (preset_id, TOKEN_OFFER):
+            return      # 도구 오류에서 먼저 알아챈 제안(시도한 경로·서버 이름이 들어 있음)을 그대로 둠
+        self._pending_offer = (preset_id, self._last_request if resume else "", "", "")
+
+    @Slot(str, str, str)
+    def _on_mcp_problem(self, server: str, kind: str, detail: str) -> None:
+        """MCP 도구가 '토큰이 틀렸다'·'허용 안 된 폴더'라고 실패: Claude가 제안 도구를 안 불러도 대답 뒤에 물어봄."""
+        if kind == "auth":
+            self._pending_offer = (TOKEN_OFFER, self._last_request, "", server)
+        elif kind == "folder":
+            self._pending_offer = ("folder", self._last_request, detail, server)
+
+    def _ask_connection(self, preset_id: str, request: str, wanted: str = "", server: str = "") -> None:
+        if preset_id == TOKEN_OFFER:
+            self._ask_new_token(server, request)
+            return
+        preset = find_preset(preset_id)
+        if preset is None:
+            return
+        existing = next((s for s in self.settings.mcp.servers if s.name == server), None) if server else None
+        existing = existing or configured_preset(preset, self.settings.mcp.servers)
+        if existing is not None:
+            if preset.id == "folder":
+                self._ask_add_folder(existing, request, wanted)
+            return
+        box = QMessageBox(QMessageBox.Icon.Question, f"방부 · {preset.title} 연결",
+                          f"{preset.title}에 연결하면 할 수 있어요.\n\n{preset.summary}\n\n"
+                          f"지금 연결할까요? {ask_phrase(preset)}" +
+                          ("\n연결되면 아까 부탁하신 것을 이어서 할게요." if request else ""), parent=self.window)
+        go = box.addButton("연결하기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is go:
+            self.open_connection_wizard(preset_id, request)
+
+    def _ask_add_folder(self, cfg, request: str, wanted: str = "") -> None:
+        """폴더 연결은 있는데 그 폴더가 허용 목록에 없을 때: 폴더만 골라 더하고 다시 연결."""
+        folders = config_folders(cfg)
+        start = guess_folder(wanted, Path.home())
+        in_docs = any(same_path(start, f) for f in self.settings.rag.folders) if wanted else False
+        box = QMessageBox(QMessageBox.Icon.Question, "방부 · 폴더 더하기",
+                          "지금은 이 폴더만 볼 수 있어요.\n\n" + "\n".join(f"· {f}" for f in folders) +
+                          "\n\n다른 폴더도 볼 수 있게 더할까요? 폴더만 고르면 돼요." +
+                          (f"\n\n'{start.name}' 폴더는 문서 검색에 등록돼 있지만, 문서 검색은 내용을 찾아 읽을 때만 써요. "
+                           "파일 목록을 보거나 옮기고 정리하려면 여기에도 더해야 해요." if in_docs else "") +
+                          ("\n더하면 아까 부탁하신 것을 이어서 할게요." if request else ""), parent=self.window)
+        go = box.addButton("폴더 고르기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("나중에", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(go)
+        box.exec()
+        if box.clickedButton() is not go:
+            return
+        folder = QFileDialog.getExistingDirectory(self.window, "방부가 더 볼 폴더 고르기", str(start))
+        if not folder:
+            return
+        updated = add_config_folder(cfg, folder)
+        if updated is None:
+            self._say("그 폴더는 이미 볼 수 있어요.", "neutral")
+            return
+        servers = self.settings.mcp.servers
+        previous = list(servers)
+        self.settings.mcp.servers = [updated if s.name == cfg.name else s for s in servers]
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            self.settings.mcp.servers = previous
+            self._say(f"폴더를 더하지 못했어요: {e}", "confused")
+            return
+        self.chatlog.add("tool", f"MCP '{cfg.name}'에 폴더 추가: {Path(folder)}")
+        # 이어서 할 때 Claude가 지난 대화의 '허용 안 됨'만 보고 또 폴더를 더하자고 하지 않게
+        self.core.note_remark(f"'{Path(folder)}' 폴더를 파일 연결의 허용 목록에 더했어요. 이제 이 폴더를 볼 수 있어요.",
+                              "폴더 허용이 바뀜 — 지난 대화의 '허용되지 않음'은 이제 맞지 않음")
+        self.mcp.status[cfg.name] = ServerStatus("연결 중")   # 다시 연결이 끝나기 전에 '연결됨'으로 오해하지 않게
+        self._resume = (cfg.name, request)
+        self._on_mcp_status()
+        self.mcp.sync_in_background()
+        self._say(f"'{Path(folder).name}' 폴더를 더하고 다시 연결하는 중이에요…", "neutral")
+        QTimer.singleShot(150_000, lambda name=cfg.name: self._resume_timeout(name))
+
+    def _ask_new_token(self, server: str, request: str) -> None:
+        """토큰이 만료됐거나 틀림: 새 토큰만 받아 자격 증명 관리자에 넣고 그 서버만 다시 연결."""
+        cfg = next((s for s in self.settings.mcp.servers if s.name == server), None)
+        if cfg is None:
+            return
+        preset = preset_for_config(cfg)
+        key = preset.secret.key if preset and preset.secret else (cfg.env_keys[0] if cfg.env_keys else "")
+        if not key:
+            self._say(f"'{server}' 연결이 인증에 실패했어요. 설정 'MCP' 탭에서 확인해 주세요.", "confused")
+            return
+        secret = preset.secret if preset and preset.secret and preset.secret.key == key else None
+        title = preset.title if preset else server
+        try:
+            dlg = TokenDialog(self.window, title, secret.label if secret else key,
+                              secret.hint if secret else "", secret.help_url if secret else "", resume=bool(request))
+            if not dlg.exec() or not dlg.token:
+                return
+            self.mcp.secrets.set(cfg.name, key, dlg.token)
+        except Exception as e:      # 창 오류·keyring 문제도 조용히 끝나지 않게
+            log.exception("토큰 바꾸기 실패")
+            self._say(f"토큰을 바꾸지 못했어요 ({type(e).__name__}). 설정 'MCP' 탭에서 확인해 주세요.", "confused")
+            return
+        self.chatlog.add("tool", f"MCP '{cfg.name}' 토큰 바꿈")
+        self.core.note_remark(f"{title} 토큰을 새로 넣었어요. 이제 다시 쓸 수 있어요.",
+                              "토큰이 바뀜 — 지난 대화의 '토큰 만료'는 이제 맞지 않음")
+        self.mcp.status[cfg.name] = ServerStatus("연결 중")   # 예전 '연결됨'을 보고 바로 이어서 하지 않게
+        self._resume = (cfg.name, request)
+        self._on_mcp_status()
+
+        def reconnect(name=cfg.name):
+            try:
+                self.mcp.disconnect(name, state="연결 중")    # 예전 토큰으로 켜진 서버를 끄고
+                self.mcp.sync()                              # 새 토큰으로 다시
+            except Exception:
+                log.exception("MCP 다시 연결 실패")
+        threading.Thread(target=reconnect, name="bangboo-mcp-token", daemon=True).start()
+        self._say(f"새 토큰으로 {title}에 다시 연결하는 중이에요…", "neutral")
+        QTimer.singleShot(150_000, lambda name=cfg.name: self._resume_timeout(name))
+
+    @Slot(str)
+    def open_connection_wizard(self, preset_id: str, resume_text: str = "") -> None:
+        preset = find_preset(preset_id)
+        if preset is None:
+            return
+        existing = configured_preset(preset, self.settings.mcp.servers)
+        if existing is not None:
+            if preset.id == "folder":           # 폴더는 하나 더 허용할 수 있음
+                self._ask_add_folder(existing, resume_text)
+            else:
+                self._say(f"{preset.title}은(는) 이미 '{existing.name}'(으)로 연결해 뒀어요.", "neutral")
+            return
+        parent = self.settings_dialog if self.settings_dialog and self.settings_dialog.isVisible() else None
+        try:
+            dlg = ConnectWizard(parent, preset, self.mcp.secrets, {s.name for s in self.settings.mcp.servers})
+            accepted = dlg.exec()
+        except Exception as e:      # 창을 못 열면 조용히 끝나지 않게 (버튼을 눌렀는데 아무 일도 없는 것처럼 보임)
+            log.exception("연결 창 열기 실패")
+            self._say(f"{preset.title} 연결 창을 열지 못했어요 ({type(e).__name__}). "
+                      "설정 'MCP' 탭의 '직접 추가'로 연결할 수 있어요.", "confused")
+            return
+        if not accepted or dlg.result_cfg is None:
+            return
+        cfg = dlg.result_cfg
+        previous = list(self.settings.mcp.servers)
+        self.settings.mcp.servers.append(cfg)
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            self.settings.mcp.servers = previous
+            self._say(f"연결 설정을 저장하지 못했어요: {e}", "confused")
+            return
+        self.chatlog.add("tool", f"MCP 연결 추가: {cfg.name} ({preset.title})")
+        self.core.note_remark(f"{preset.title} 연결을 추가했어요. 이제 그 도구를 쓸 수 있어요.",
+                              "연결이 바뀜 — 지난 대화의 '연결이 없음'은 이제 맞지 않음")
+        self._resume = (cfg.name, resume_text)
+        self._on_mcp_status()                   # 설정 탭 목록 새로고침
+        self.mcp.sync_in_background()
+        self._say(f"{preset.title}에 연결하는 중이에요… 처음엔 필요한 걸 내려받느라 1분쯤 걸릴 수 있어요.", "neutral")
+        QTimer.singleShot(150_000, lambda name=cfg.name: self._resume_timeout(name))
+
+    def _check_resume(self) -> None:
+        if not self._resume:
+            return
+        name, text = self._resume
+        st = self.mcp.status.get(name)
+        if st is None or st.state not in ("연결됨", "오류"):
+            return
+        self._resume = None
+        if st.state == "오류":
+            self._say(f"연결하지 못했어요: {st.error[:200]}\n설정 'MCP' 탭에서 확인해 주세요.", "confused")
+            return
+        tools = len(st.tools)
+        if text:
+            self._say(f"연결됐어요! 도구 {tools}개가 생겼어요. 아까 부탁하신 것 이어서 할게요.", "happy")
+            QTimer.singleShot(1500, lambda: self._resume_request(text))
+        else:
+            self._say(f"연결됐어요! 도구 {tools}개가 생겼어요. 이제 부탁해 보세요.", "happy")
+
+    def _resume_request(self, text: str, tries: int = 0) -> None:
+        if self.window.busy and tries < 20:       # 다른 대답 중이면 잠깐 기다림
+            QTimer.singleShot(2000, lambda: self._resume_request(text, tries + 1))
+            return
+        if not self.window.busy:
+            self._on_message(text)
+
+    def _resume_timeout(self, name: str) -> None:
+        if self._resume and self._resume[0] == name:
+            self._resume = None
+            self._say("연결이 오래 걸리고 있어요. 설정 'MCP' 탭에서 상태를 확인해 주세요.", "confused")
 
     def _reconnect_mcp(self) -> None:
         """'다시 연결': 모두 끊고 설정대로 다시 (토큰을 바꿨을 때 등)."""
@@ -697,10 +932,106 @@ class BangbooApp(QObject):
         self._say("목소리를 켰어요!" if tts.enabled else "목소리를 껐어요. 말풍선으로만 말할게요.", "happy")
 
     # ── 대화 ──────────────────────────────────────────────
+    # ── 파일 끌어다 놓기 ──────────────────────────────────
+    def _attachment_names(self) -> list[str]:
+        return [Path(p).name for p in self.pending_files]
+
+    def _refresh_attachments(self) -> None:
+        names = self._attachment_names()
+        self.window.set_attachments(names)
+        if self.chatlog_window is not None:
+            self.chatlog_window.set_attachments(names)
+
+    @Slot(list)
+    def _on_files_dropped(self, paths: list) -> None:
+        folders, paths = split_folders([str(p) for p in paths])
+        if folders:                   # 폴더는 첨부가 아니라 문서 검색에 등록할지 물어봄
+            self._offer_folder_registration(folders)
+        if not paths:
+            return
+        before = len(self.pending_files)
+        self.pending_files, problems = accepted_paths(self.pending_files + paths)
+        self._refresh_attachments()
+        added = len(self.pending_files) - before
+        for problem in problems:
+            self.chatlog.add("notice", problem)
+        if added > 0:
+            self.window.open_input()
+            text = (f"{attach_label(self._attachment_names())} 붙여 뒀어요. 무엇을 할까요?\n"
+                    "(그냥 Enter면 요약 · 빈 칸에서 Backspace면 빼기)")
+        else:
+            text = "\n".join(problems) or "붙일 파일이 없어요."
+        if problems and added > 0:
+            text += "\n" + problems[0] + (f" 외 {len(problems) - 1}건" if len(problems) > 1 else "")
+        self.window.show_notice(text)
+
+    def _offer_folder_registration(self, folders: list[str]) -> None:
+        """폴더를 놓으면: 문서 검색에 등록할지 묻고, 수락하면 등록·켜기·읽기 시작까지 한 번에."""
+        merged, added, already = merge_folders(self.settings.rag.folders, folders)
+        if not added:
+            names = ", ".join(f"'{Path(f).name}'" for f in already)
+            self.window.show_notice(f"{names}은(는) 이미 문서 검색에 들어 있어요. 그냥 '…에서 찾아줘'처럼 물어봐 주세요!")
+            return
+        listing = "\n".join(f"· {Path(f).name}   ({f})" for f in added)
+        box = QMessageBox(QMessageBox.Icon.Question, "방부 · 문서 검색에 등록할까요?",
+                          "폴더는 한 번 보고 마는 파일과 달리 설정의 '문서 검색'에 등록해서 써요.\n\n"
+                          f"{listing}\n\n"
+                          "등록하면 폴더 안 문서를 이 PC 안에서 색인해 두고, 질문하면 관련된 부분만 찾아 답해요.\n"
+                          "(.env·키·인증서 파일과 .git·.venv·node_modules 폴더는 읽지 않아요)\n\n"
+                          "이 폴더를 문서 검색에 등록할까요?", parent=self.window)
+        register = box.addButton("등록하기", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("취소", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(register)
+        box.exec()
+        if box.clickedButton() is not register:
+            self.window.show_notice("등록하지 않았어요. 필요하면 설정 '문서 검색'에서 언제든 추가할 수 있어요.")
+            return
+        rag = self.settings.rag
+        previous = (list(rag.folders), rag.enabled)
+        rag.folders, rag.enabled = merged, True
+        try:
+            self.settings.save()
+        except (ValueError, OSError) as e:
+            rag.folders, rag.enabled = previous
+            self._say(f"폴더를 등록하지 못했어요: {e}", "confused")
+            return
+        self._on_rag_changed(True)                       # 꺼져 있었어도 켜고, 바로 읽기 시작
+        docs_tab = getattr(self.settings_dialog, "docs_tab", None) if self.settings_dialog else None
+        if docs_tab is not None:
+            docs_tab.refresh()
+        self.chatlog.add("tool", "문서 검색에 폴더 등록: " + ", ".join(added))
+        names = ", ".join(f"'{Path(f).name}'" for f in added)
+        self._say(f"{names} 폴더를 문서 검색에 등록하고 읽기 시작했어요! "
+                  "다 읽으면 '…에서 찾아줘'처럼 물어봐 주세요.", "happy")
+
+    @Slot()
+    def _clear_attachments(self) -> None:
+        if self.pending_files:
+            self.pending_files = []
+            self._refresh_attachments()
+            self.window.show_notice("붙인 파일을 뺐어요.")
+
+    @Slot(str, list)
+    def _on_attached(self, summary: str, problems: list) -> None:
+        if summary:
+            self.chatlog.add("tool", f"붙인 파일 보냄: {summary}")
+        for problem in problems:
+            self.chatlog.add("notice", problem)
+
+    @Slot(str)
+    def _on_attach_failed(self, message: str) -> None:
+        self.window.set_busy(False)
+        self.foreground.release()
+        self._say(f"붙인 파일을 읽지 못해서 Claude에게 보내지 않았어요.\n{message}", "confused")
+
     @Slot(str)
     def _on_message(self, text: str) -> None:
         if self._quitting:
             return
+        if not text.strip():
+            if not self.pending_files:
+                return
+            text = DEFAULT_ATTACH_REQUEST                # 파일만 붙이고 빈 Enter → 요약
         self.chatlog.add("user", text)
         if is_command(text):
             text = command_catalog.canonical(text)       # '/방해금지' → '/dnd' (한국어 별칭)
@@ -746,7 +1077,11 @@ class BangbooApp(QObject):
         self.foreground.freeze()                          # '이 화면'은 말을 건 순간 보던 창
         example = make_example(self.core.profile.voice_pack())
         self.window.show_thinking(f"{example}…?" if example else "")
-        self.talk_requested.emit(text)
+        self._last_request = text
+        files, self.pending_files = self.pending_files, []   # 붙인 파일은 이번 대답에만 쓰고 비움
+        if files:
+            self._refresh_attachments()
+        self.talk_requested.emit(text, files)
 
     def _watch_busy(self) -> None:
         """대답이 45초 넘게 안 오면, 어디서 멈췄는지 모든 스레드의 위치를 로그에 남긴다 (한 번만)."""
@@ -791,9 +1126,13 @@ class BangbooApp(QObject):
             log.exception("말풍선 표시 실패")
             self.window.show_notice(subtitle or "대답을 표시하지 못했어요.")
         self._speak(reply.speech)                       # 대화 답도 목소리로
+        if self._pending_offer:                         # 대답을 먼저 보여 준 뒤 연결을 권함
+            offer, self._pending_offer = self._pending_offer, None
+            QTimer.singleShot(700, lambda: self._ask_connection(*offer))
 
     @Slot(str)
     def _on_error(self, message: str) -> None:
+        self._pending_offer = None
         self.window.set_busy(False)
         self.foreground.release()
         log.info("대답 실패 (%.1f초)", time.monotonic() - self._busy_since)
@@ -908,10 +1247,39 @@ class BangbooApp(QObject):
 
     @Slot(str)
     def _ask_approval(self, message: str) -> None:
-        answer = QMessageBox.question(self.window, "방부가 허락을 구해요", f"{message}\n\n해도 될까요?")
-        ok = answer == QMessageBox.StandardButton.Yes
+        ok = False
+        try:
+            box = QMessageBox(QMessageBox.Icon.Question, "방부가 허락을 구해요", f"{message}\n\n해도 될까요?",
+                              parent=self.window)
+            yes = box.addButton("허락", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton("거절", QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(yes)
+            box.exec()
+            ok = box.clickedButton() is yes
+        except Exception:       # 창 오류로 작업자가 2분 동안 기다리지 않게
+            log.exception("허락 창 실패")
         self.chatlog.add("approval", f"{message}\n→ {'허락함' if ok else '허락하지 않음'}")
         self.bridge.answer(ok)
+
+    @Slot(object)
+    def _ask_batch_approval(self, messages: list) -> None:
+        answer = None
+        try:
+            dlg = BatchApprovalDialog(self.window, list(messages))
+            if dlg.exec():
+                answer = dlg.answer
+        except Exception:
+            log.exception("허락 목록 창 실패")
+        allowed = answer.allowed if answer else [False] * len(messages)
+        skipped = [m for m, ok in zip(messages, allowed) if not ok]
+        summary = f"한 번에 허락받기 {len(messages)}개 → 허락 {sum(allowed)}개"
+        if skipped:
+            summary += ", 뺀 것:\n" + "\n".join(f"· {m}" for m in skipped[:20]) + \
+                       (f"\n· …외 {len(skipped) - 20}개" if len(skipped) > 20 else "")
+        if answer and answer.allow_rest:
+            summary += "\n(이번 부탁에서 이어지는 작업은 묻지 않기)"
+        self.chatlog.add("approval", summary)
+        self.bridge.answer_many(answer)
 
     @Slot(object)
     def _ask_sites(self, proposals) -> None:
@@ -1037,6 +1405,9 @@ class BangbooApp(QObject):
             self.chatlog_window.message_sent.connect(self._on_message)        # 여기서 보낸 말도 똑같이 처리
             self.window.busy_changed.connect(self.chatlog_window.set_busy)
             self.chatlog_window.set_busy(self.window.busy)
+            self.chatlog_window.files_dropped.connect(self._on_files_dropped)
+            self.chatlog_window.attachments_cleared.connect(self._clear_attachments)
+            self.chatlog_window.set_attachments(self._attachment_names())
         self.chatlog_window.show()
         self.chatlog_window.raise_()
         self.chatlog_window.activateWindow()

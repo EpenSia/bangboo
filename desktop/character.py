@@ -1,4 +1,4 @@
-"""화면 구석에 떠 있는 방부 캐릭터 창 (젠존제 로프넷 커스텀 QPainter HUD 적용)."""
+"""화면 구석에 떠 있는 방부 캐릭터 창 (레트로 HUD 스타일의 커스텀 QPainter)."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ from PySide6.QtWidgets import QApplication, QCompleter, QLabel, QLineEdit, QMenu
 
 from desktop.arcade_widgets import BangbooHudDock, ChamferedBubble, ChamferedInputFrame
 from desktop.ui_logic import (
-    InputHistory, UiPrefs, bubble_duration_ms, bubble_html, default_position, find_character_image, notice_html,
-    valid_position,
+    InputHistory, UiPrefs, attach_placeholder, bubble_duration_ms, bubble_html, default_position,
+    find_character_image, notice_html, outgoing_text, valid_position,
 )
 from logic_core.logs import get_logger
 
@@ -33,6 +33,7 @@ class HistoryLineEdit(QLineEdit):
     """↑/↓로 예전에 보낸 말을 다시 불러오는 입력창. '/'를 치면 명령어 자동완성 목록이 뜬다."""
 
     submit_requested = Signal()   # 인자가 필요 없는 명령을 목록에서 고르면 바로 보내기
+    backspace_on_empty = Signal()  # 빈 칸에서 Backspace → 붙인 파일 빼기
 
     def __init__(self, history: InputHistory):
         super().__init__()
@@ -92,6 +93,9 @@ class HistoryLineEdit(QLineEdit):
             self.setText(self.history.next(self.text()))
             self.end(False)
             return
+        if event.key() == Qt.Key.Key_Backspace and not self.text():
+            self.backspace_on_empty.emit()
+            return
         super().keyPressEvent(event)
 
 
@@ -118,8 +122,18 @@ def load_movie(path: Path, size: int) -> QMovie:
     return movie
 
 
+def dropped_local_files(event) -> list[str]:
+    """끌어 온 것 중 내 PC의 파일·폴더 경로만 (웹 주소 등은 뺌)."""
+    md = event.mimeData()
+    if md is None or not md.hasUrls():
+        return []
+    return [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+
+
 class CharacterWindow(QWidget):
     message_sent = Signal(str)
+    files_dropped = Signal(list)       # 끌어다 놓은 파일 경로들 → 앱이 확인해서 붙임
+    attachments_cleared = Signal()     # 붙인 파일 빼기
     busy_changed = Signal(bool)   # 대화 기록 창의 입력칸도 같이 막고 풀게
     menu_requested = Signal(QPoint)
 
@@ -133,6 +147,8 @@ class CharacterWindow(QWidget):
         self._drag_offset: QPoint | None = None
         self._dragging = False
         self.busy = False
+        self.attach_names: list[str] = []
+        self.setAcceptDrops(True)
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
@@ -179,6 +195,8 @@ class CharacterWindow(QWidget):
         self.input.setPlaceholderText(INPUT_PLACEHOLDER)
         self.input.returnPressed.connect(self._send)
         self.input.submit_requested.connect(self._send)
+        self.input.backspace_on_empty.connect(self._clear_attachments)
+        self.input.setAcceptDrops(False)    # 파일을 입력칸에 놓아도 경로 글자가 아니라 '붙이기'로 (창이 받음)
         self.input_frame = ChamferedInputFrame(self.input)
         self.input_frame.hide()
         input_layout.addWidget(self.input_frame)
@@ -339,12 +357,36 @@ class CharacterWindow(QWidget):
     def _send(self) -> None:
         if self.input.just_completed:   # 목록에서 고른 Enter는 _after_completed가 처리
             return
-        text = self.input.text().strip()
-        if not text or self.busy:
+        text = outgoing_text(self.input.text(), bool(self.attach_names))
+        if text is None or self.busy:
             return
-        self.history.add(text)
+        if text:
+            self.history.add(text)
         self.input.clear()
-        self.message_sent.emit(text)
+        self.message_sent.emit(text)    # 파일만 붙이고 빈 Enter면 '' (앱이 '요약'으로 바꿈)
+
+    # ── 파일 끌어다 놓기 ──────────────────────────────────
+    def set_attachments(self, names: list[str]) -> None:
+        """붙인 파일 표시: 입력칸 안내 문구와 풍선 도움말."""
+        self.attach_names = list(names)
+        self.input.setPlaceholderText(attach_placeholder(self.attach_names, INPUT_PLACEHOLDER, short=True))
+        self.input.setToolTip("붙인 파일:\n" + "\n".join(self.attach_names) + "\n(빈 칸에서 Backspace: 빼기)"
+                              if self.attach_names else "")
+
+    def _clear_attachments(self) -> None:
+        if self.attach_names:
+            self.attachments_cleared.emit()
+
+    def dragEnterEvent(self, event) -> None:
+        if dropped_local_files(event):
+            event.acceptProposedAction()
+            self.show_notice("여기 놓으면 파일을 붙여 둘게요. 놓은 뒤 할 일을 말해 주세요!")
+
+    def dropEvent(self, event) -> None:
+        paths = dropped_local_files(event)
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:

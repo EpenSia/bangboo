@@ -10,7 +10,11 @@ from PySide6.QtWidgets import (
 
 from desktop import theme
 from desktop.theme_apply import hazard_strip
-from desktop.ui_logic import COMPOSE_PLACEHOLDER, InputHistory, compose_height, compose_history_key, compose_outgoing
+from desktop.character import dropped_local_files
+from desktop.ui_logic import (
+    COMPOSE_PLACEHOLDER, InputHistory, attach_label, attach_placeholder, compose_height, compose_history_key,
+    compose_outgoing,
+)
 from logic_core.chatlog import ChatLog, LogEntry
 
 HIDDEN_WHEN_SIMPLE = {"tool", "approval"}
@@ -25,6 +29,8 @@ class ComposeBox(QPlainTextEdit):
     """여러 줄 입력칸: Enter 보내기, Shift+Enter 줄바꿈, 첫/마지막 줄에서 ↑↓는 예전 입력. 쓴 만큼 높이가 자람."""
 
     submit_requested = Signal()
+    backspace_on_empty = Signal()   # 빈 칸에서 Backspace → 붙인 파일 빼기
+    files_dropped = Signal(list)    # 입력칸에 파일을 놓으면 경로 글자 대신 '붙이기'로
 
     def __init__(self, history: InputHistory | None):
         super().__init__()
@@ -50,6 +56,26 @@ class ComposeBox(QPlainTextEdit):
         self.setPlainText(text)
         self.moveCursor(QTextCursor.MoveOperation.End)
 
+    def dragEnterEvent(self, event) -> None:
+        if dropped_local_files(event):
+            event.acceptProposedAction()
+        else:
+            super().dragEnterEvent(event)    # 글자 끌어 넣기는 평소대로
+
+    def dragMoveEvent(self, event) -> None:
+        if dropped_local_files(event):
+            event.acceptProposedAction()
+        else:
+            super().dragMoveEvent(event)
+
+    def dropEvent(self, event) -> None:
+        paths = dropped_local_files(event)
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+        else:
+            super().dropEvent(event)
+
     def keyPressEvent(self, event) -> None:
         key, mods = event.key(), event.modifiers()
         if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
@@ -64,11 +90,16 @@ class ComposeBox(QPlainTextEdit):
                 text = self.toPlainText()
                 self._set_text(self.history.previous(text) if up else self.history.next(text))
                 return
+        if key == Qt.Key.Key_Backspace and not self.toPlainText():
+            self.backspace_on_empty.emit()
+            return
         super().keyPressEvent(event)
 
 
 class ChatLogWindow(QWidget):
     message_sent = Signal(str)   # 아래 입력칸에서 보낸 말 (방부 대화창에서 보낸 것과 똑같이 처리)
+    files_dropped = Signal(list)       # 끌어다 놓은 파일 경로들
+    attachments_cleared = Signal()     # 붙인 파일 빼기
 
     def __init__(self, log: ChatLog, name: callable, history: InputHistory | None = None):
         super().__init__(None, Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
@@ -106,8 +137,26 @@ class ChatLogWindow(QWidget):
         bottom.addWidget(clear)
 
         self.busy = False
+        self.attach_names: list[str] = []
+        self.setAcceptDrops(True)
         self.compose = ComposeBox(history)
         self.compose.submit_requested.connect(self._send)
+        self.compose.backspace_on_empty.connect(self._clear_attachments)
+        self.compose.files_dropped.connect(self.files_dropped.emit)
+        self.view.setAcceptDrops(False)       # 기록·찾기 칸에 놓아도 창이 받아서 '붙이기'로
+        self.view.viewport().setAcceptDrops(False)
+        self.search.setAcceptDrops(False)
+        self.attach_info = QLabel()
+        self.attach_info.setWordWrap(True)
+        self.attach_clear = QPushButton("빼기")
+        self.attach_clear.clicked.connect(self._clear_attachments)
+        attach_row = QHBoxLayout()
+        attach_row.addWidget(self.attach_info, 1)
+        attach_row.addWidget(self.attach_clear)
+        self.attach_row = QWidget()
+        self.attach_row.setLayout(attach_row)
+        attach_row.setContentsMargins(0, 0, 0, 0)
+        self.attach_row.hide()
         self.send_button = QPushButton("보내기")
         self.send_button.clicked.connect(self._send)
         compose_row = QHBoxLayout()
@@ -118,6 +167,7 @@ class ChatLogWindow(QWidget):
         layout.addWidget(self.hazard)
         layout.addLayout(top)
         layout.addWidget(self.view, 1)
+        layout.addWidget(self.attach_row)
         layout.addLayout(compose_row)
         layout.addLayout(bottom)
 
@@ -132,14 +182,38 @@ class ChatLogWindow(QWidget):
         self.send_button.setEnabled(not busy)
         self.send_button.setText("생각 중…" if busy else "보내기")
 
+    # ── 파일 끌어다 놓기 ──────────────────────────────────
+    def set_attachments(self, names: list[str]) -> None:
+        self.attach_names = list(names)
+        self.attach_row.setVisible(bool(names))
+        self.attach_info.setText(f"{attach_label(names)} — 할 일을 쓰거나, 비워 두고 Enter면 요약해요" if names else "")
+        self.attach_info.setToolTip("\n".join(names))
+        self.compose.setPlaceholderText(attach_placeholder(names, COMPOSE_PLACEHOLDER))
+
+    def _clear_attachments(self) -> None:
+        if self.attach_names:
+            self.attachments_cleared.emit()
+
+    def dragEnterEvent(self, event) -> None:
+        if dropped_local_files(event):
+            event.acceptProposedAction()
+            self.info.setText("놓으면 파일을 붙여 둘게요. 그다음 할 일을 써 주세요.")
+
+    def dropEvent(self, event) -> None:
+        paths = dropped_local_files(event)
+        if paths:
+            event.acceptProposedAction()
+            self.files_dropped.emit(paths)
+            self.compose.setFocus()
+
     def _send(self) -> None:
         text = compose_outgoing(self.compose.toPlainText())
-        if not text:
+        if not text and not self.attach_names:
             return
         if self.busy:
             self.info.setText("방부가 앞의 말에 대답하는 중이에요. 끝나면 보내 주세요 (쓴 글은 그대로 있어요).")
             return
-        if self.compose.history is not None:
+        if text and self.compose.history is not None:
             self.compose.history.add(text)
         self.compose.clear()
         if self.search.text():                 # 찾기 중이면 방금 보낸 말이 안 보이니 풀어 줌

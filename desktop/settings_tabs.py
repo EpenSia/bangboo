@@ -42,8 +42,9 @@ from logic_core.tools import ToolError
 from logic_core.listen import MODELS, clean_wake_words, wake_word_problem
 from logic_core.mcp import (
     PERMISSIONS, McpManager, McpServerConfig, SecretStore, claude_desktop_config_path, clean_server_name,
-    import_claude_desktop,
+    import_claude_desktop, split_command,
 )
+from logic_core.mcp_presets import catalog_cards
 from logic_core.rag.semantic import MODELS as SEMANTIC_MODELS, SemanticIndex
 from logic_core.screen import PERMISSIONS as SCREEN_PERMISSIONS
 from logic_core.webpage import PERMISSIONS as WEB_PERMISSIONS
@@ -2170,9 +2171,11 @@ class McpServerDialog(QDialog):
         except Exception as e:   # keyring 백엔드 없음 등
             QMessageBox.warning(self, "방부", f"토큰을 저장하지 못했어요: {e}")
             return
+        # '명령' 칸에 'npx -y 패키지 폴더'를 한 줄로 다 넣었으면 알아서 나눔
+        command, args = split_command(self.command.text(),
+                                      [a.strip() for a in self.args.toPlainText().splitlines() if a.strip()])
         self.result_cfg = McpServerConfig(
-            name=name, command=self.command.text().strip(),
-            args=[a.strip() for a in self.args.toPlainText().splitlines() if a.strip()],
+            name=name, command=command, args=args,
             env_keys=sorted(env), enabled=self.enabled.isChecked(), permission=self.permission.currentData(),
             cwd=self.original.cwd if self.original else "",
             auto_readonly=self.auto_readonly.isChecked(),
@@ -2184,6 +2187,7 @@ class McpTab(QWidget):
     """MCP 서버 목록: 추가·고치기·지우기·다시 연결, Claude Desktop 설정 가져오기. 서버마다 상태·도구 수."""
     mcp_changed = Signal()            # 설정이 바뀜 → 앱이 연결을 맞춤
     reconnect_requested = Signal()
+    easy_connect_requested = Signal(str)   # 프리셋 id → 앱이 연결 창을 띄움 (연결되면 알려 주는 것까지 앱이 함)
 
     def __init__(self, settings: Settings, manager: McpManager):
         super().__init__()
@@ -2194,25 +2198,58 @@ class McpTab(QWidget):
             "서버는 이 PC에서 실행되는 프로그램이라 <b>믿을 수 있는 것만</b> 추가해 주세요. "
             "기본은 도구를 쓸 때마다 허락을 받아요.")
         intro.setWordWrap(True)
+        # ① 연결된 프로그램: 이미 연결한 것만 (고치기·지우기·다시 연결)
+        connected_title = QLabel("<b>연결된 프로그램</b>")
+        self.empty = QLabel("아직 연결한 프로그램이 없어요. 아래 '연결할 수 있는 프로그램'에서 골라 보세요. "
+                            "방부에게 그냥 부탁해도 돼요 (연결이 필요하면 방부가 먼저 물어봐요).")
+        self.empty.setWordWrap(True)
+        self.empty.setStyleSheet(f"color:{theme.current().quiet}")
         self.list = QListWidget()
+        self.list.setMaximumHeight(150)
         self.list.itemDoubleClicked.connect(lambda _i: self._edit())
         self.detail = QLabel()
         self.detail.setWordWrap(True)
         self.detail.setStyleSheet(f"color:{theme.current().quiet}")
         self.list.currentRowChanged.connect(lambda _r: self._show_detail())
-
-        buttons = QHBoxLayout()
-        for text, slot in (("추가", self._add), ("고치기", self._edit), ("지우기", self._remove),
-                           ("Claude Desktop에서 가져오기", self._import), ("다시 연결", self._reconnect)):
+        self.manage = QWidget()
+        buttons = QHBoxLayout(self.manage)
+        buttons.setContentsMargins(0, 0, 0, 0)
+        for text, slot in (("고치기", self._edit), ("지우기", self._remove), ("다시 연결", self._reconnect)):
             b = QPushButton(text)
             b.clicked.connect(slot)
             buttons.addWidget(b)
         buttons.addStretch()
+
+        # ② 연결할 수 있는 프로그램: 카드 (추천 '내 PC 폴더'가 맨 앞). 예전 '쉽게 연결하기 ▾' 메뉴를 합침
+        catalog_title = QLabel("<b>연결할 수 있는 프로그램</b>")
+        cards_row = QHBoxLayout()
+        self.cards: dict[str, dict] = {}
+        for info in catalog_cards(self.settings.mcp.servers):
+            frame, parts = self._build_card(info.preset_id, info.recommended)
+            self.cards[info.preset_id] = parts
+            cards_row.addWidget(frame, 1)
+        other = QHBoxLayout()
+        other_label = QLabel("그 밖의 프로그램:")
+        other_label.setStyleSheet(f"color:{theme.current().quiet}")
+        other.addWidget(other_label)
+        for text, slot in (("직접 추가", self._add), ("Claude Desktop에서 가져오기", self._import)):
+            b = QPushButton(text)
+            b.clicked.connect(slot)
+            other.addWidget(b)
+        other.addStretch()
+
         layout = QVBoxLayout(self)
         layout.addWidget(intro)
+        layout.addSpacing(6)
+        layout.addWidget(connected_title)
+        layout.addWidget(self.empty)
         layout.addWidget(self.list)
-        layout.addLayout(buttons)
+        layout.addWidget(self.manage)
         layout.addWidget(self.detail)
+        layout.addSpacing(10)
+        layout.addWidget(catalog_title)
+        layout.addLayout(cards_row)
+        layout.addLayout(other)
 
         # 반대 방향: 다른 AI 앱이 방부의 문서 검색을 쓰게 (방부 MCP 서버)
         serve_title = QLabel("<b>다른 AI 앱에서 방부 쓰기</b>")
@@ -2240,6 +2277,48 @@ class McpTab(QWidget):
     def showEvent(self, event) -> None:
         self.refresh()
         super().showEvent(event)
+
+    def _build_card(self, preset_id: str, recommended: bool) -> tuple[QFrame, dict]:
+        """'연결할 수 있는 프로그램' 카드 하나. 글자·버튼은 _update_cards가 채움."""
+        t = theme.current()
+        frame = QFrame()
+        frame.setObjectName(f"mcpCard_{preset_id}")
+        color = t.accent if recommended else t.quiet
+        frame.setStyleSheet(f"QFrame#mcpCard_{preset_id} {{ border: 2px solid {color}; border-radius: 10px; }}")
+        title, body, note = QLabel(), QLabel(), QLabel()
+        body.setWordWrap(True)
+        note.setWordWrap(True)
+        note.setStyleSheet(f"color:{t.quiet}")
+        button = QPushButton()
+        button.clicked.connect(lambda _=False, pid=preset_id: self.easy_connect_requested.emit(pid))
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(button)
+        box = QVBoxLayout(frame)
+        box.addWidget(title)
+        box.addWidget(body)
+        box.addWidget(note)
+        box.addStretch()
+        box.addLayout(row)
+        return frame, {"title": title, "body": body, "note": note, "button": button}
+
+    def _update_cards(self) -> None:
+        quiet = theme.current().quiet
+        icons = {"folder": "📁", "github": "🐙", "notion": "📝"}
+        for info in catalog_cards(self.settings.mcp.servers):
+            parts = self.cards.get(info.preset_id)
+            if parts is None:
+                continue
+            tag = "추천 · 가장 많이 써요" if info.recommended else ""
+            if info.connected_as:
+                tag = (tag + " · " if tag else "") + f"'{info.connected_as}'(으)로 연결됨"
+            parts["title"].setText(f"<b>{icons.get(info.preset_id, '🔌')} {html.escape(info.title)}</b>"
+                                   + (f"<br><span style='color:{quiet}'>{html.escape(tag)}</span>" if tag else ""))
+            parts["body"].setText(html.escape(info.summary) + "<br>예: " +
+                                  " · ".join(f"“{html.escape(e)}”" for e in info.examples))
+            parts["note"].setText(info.note)
+            parts["button"].setText(info.button)
+            parts["button"].setEnabled(info.button_enabled)
 
     def _register_claude_desktop(self) -> None:
         from logic_core.mcp import claude_desktop_config_path
@@ -2281,12 +2360,17 @@ class McpTab(QWidget):
             self.list.addItem(f"{cfg.name}  —  {state}")
         if self.list.count():
             self.list.setCurrentRow(min(max(row, 0), self.list.count() - 1))
+        has = self.list.count() > 0
+        self.list.setVisible(has)                       # 비었으면 빈 상자 대신 안내 한 줄
+        self.manage.setVisible(has)
+        self.empty.setVisible(not has)
+        self._update_cards()
         self._show_detail()
 
     def _show_detail(self) -> None:
         cfg = self._current()
         if cfg is None:
-            self.detail.setText("등록된 MCP 서버가 없어요. '추가'나 'Claude Desktop에서 가져오기'로 시작해 보세요.")
+            self.detail.setText("")
             return
         tools = self.manager.all_tools().get(cfg.name, [])
         shown = ", ".join(t.split("__", 1)[-1] for t in tools[:12]) + (" …" if len(tools) > 12 else "")

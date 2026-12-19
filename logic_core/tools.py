@@ -105,6 +105,15 @@ class ToolRegistry:
             tools = list(self._tools.values())
         return [{"name": t.name, "description": t.description, "input_schema": t.input_schema} for t in tools]
 
+    def needs_approval(self, name: str, args: dict) -> str | None:
+        """이 호출이 허락을 받아야 하면 주인에게 보여 줄 문장, 아니면 None."""
+        tool = self.get(name)
+        if tool is None or tool.permission != "approve":
+            return None
+        if tool.needs_approval is not None and not tool.needs_approval(args):
+            return None
+        return tool.action_text(args)
+
     def execute(
         self,
         name: str,

@@ -1,8 +1,8 @@
-"""젠존제(ZZZ) 랜덤 플레이 · CRT 레트로 감성의 커스텀 QPainter 위젯 모음.
+"""아케이드·CRT 레트로 감성의 커스텀 QPainter 위젯 모음.
 
 - ChamferedBubble      : 두툼한 라운드 말풍선 + 솔리드 잉크 그림자 + 은은한 CRT 주사선
 - ArcadeButton         : 카세트 버튼 감성의 라운드 3D 버튼
-- InterKnotCard        : 웜 다크 패널 + 라운드 인덱스 탭 카드
+- IndexTabCard        : 웜 다크 패널 + 라운드 인덱스 탭 카드
 - ChamferedInputFrame  : 깔끔한 캡슐형 레트로 입력창
 - BangbooHudDock       : 방부 발밑 소형 알약(Pill) 스티커 배지
 """
@@ -188,7 +188,7 @@ class ArcadeButton(QPushButton):
 
 
 # ── 3. 비디오 가게 인덱스 카드 컨테이너 ─────────────────────
-class InterKnotCard(QWidget):
+class IndexTabCard(QWidget):
     """둥근 CRT 패널 + 상단 카세트 라벨 탭 카드."""
 
     def __init__(self, title: str = "", badge_color: str = LIME, parent=None):
@@ -376,8 +376,8 @@ if __name__ == "__main__":
     hud.set_emotion("excited")
     root.addWidget(hud, alignment=Qt.AlignmentFlag.AlignHCenter)
 
-    card = InterKnotCard("RANDOM PLAY // TAPE-01", LIME)
-    info = QLabel("둥근 CRT 베젤과 따뜻한 크림색 말풍선으로 정돈된 젠존제 레트로 톤입니다.")
+    card = IndexTabCard("RANDOM PLAY // TAPE-01", LIME)
+    info = QLabel("둥근 CRT 베젤과 따뜻한 크림색 말풍선으로 정돈된 아케이드 레트로 톤입니다.")
     info.setWordWrap(True)
     info.setStyleSheet(f"color: {CREAM}; background: transparent;")
     card.body_layout.addWidget(info)

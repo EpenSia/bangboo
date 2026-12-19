@@ -181,3 +181,125 @@ def test_server_env_forces_utf8_but_user_wins():
     env = server_env({"PATH": "x", "PYTHONIOENCODING": "cp949"}, {"TOKEN": "t"})
     assert env["PYTHONUTF8"] == "1" and env["PYTHONIOENCODING"] == "utf-8" and env["TOKEN"] == "t" and env["PATH"] == "x"
     assert server_env({}, {"PYTHONIOENCODING": "latin-1"})["PYTHONIOENCODING"] == "latin-1"
+
+
+# ── 토큰 만료·허용 안 된 폴더: 앱에 알리고 Claude에겐 짧게 말하라고 ─────────
+def test_classify_tool_error():
+    from logic_core.mcp import classify_tool_error
+    assert classify_tool_error("MCP 도구 오류: failed to list issues: GET https://api.github.com/...: 401 Bad credentials []") \
+        == ("auth", "")
+    assert classify_tool_error('{"object":"error","status":401,"code":"unauthorized","message":"API token is invalid."}')[0] == "auth"
+    assert classify_tool_error("MCP 도구 오류: Error: Access denied - path outside allowed directories: "
+                               "C:\\Users\\Downloads not in E:\\Workplace\\bangboo") == ("folder", "C:\\Users\\Downloads")
+    assert classify_tool_error("Access denied - path outside allowed directories") == ("folder", "")
+    assert classify_tool_error("MCP 도구 오류: 404 Not Found") is None
+    assert classify_tool_error("") is None
+    assert classify_tool_error("issue #4010 closed") is None          # 숫자 안의 401은 아님
+
+
+class _FakeClient:
+    def __init__(self, cfg, env, reply):
+        self.alive, self.server_info, self.reply = False, {"name": "fake"}, reply
+
+    def start(self): self.alive = True
+    def initialize(self): pass
+    def list_tools(self): return [{"name": "read", "inputSchema": {}}]
+    def call_tool(self, name, args): return self.reply
+    def close(self): self.alive = False
+
+
+@pytest.mark.parametrize("reply_text, kind, detail, note", [
+    ("401 Bad credentials", "auth", "", "토큰이 만료된 것 같아요"),
+    ("Access denied - path outside allowed directories: C:\\Users\\Downloads not in E:\\Work", "folder",
+     "C:\\Users\\Downloads", "더하면 할 수 있어요"),
+])
+def test_manager_reports_fixable_problems(reply_text, kind, detail, note):
+    registry, seen = ToolRegistry(), []
+    settings = McpSettings([McpServerConfig("srv", "x")])
+    reply = {"isError": True, "content": [{"type": "text", "text": reply_text}]}
+    m = McpManager(lambda: settings, registry, SecretStore({}),
+                   client_factory=lambda cfg, env: _FakeClient(cfg, env, reply),
+                   on_problem=lambda *a: seen.append(a))
+    m.sync()
+    with pytest.raises(ToolError) as e:
+        registry.get("mcp_srv__read").func({})
+    assert seen == [("srv", kind, detail)] and note in str(e.value) and reply_text in str(e.value)
+
+
+def test_manager_ordinary_error_is_not_reported():
+    registry, seen = ToolRegistry(), []
+    settings = McpSettings([McpServerConfig("srv", "x")])
+    reply = {"isError": True, "content": [{"type": "text", "text": "404 Not Found"}]}
+    m = McpManager(lambda: settings, registry, SecretStore({}),
+                   client_factory=lambda cfg, env: _FakeClient(cfg, env, reply),
+                   on_problem=lambda *a: seen.append(a))
+    m.sync()
+    with pytest.raises(ToolError, match="404"):
+        registry.get("mcp_srv__read").func({})
+    assert seen == []
+
+
+def test_allowed_directories_result_points_to_folder_offer():
+    from logic_core.mcp import ALLOWED_DIRS_NOTE
+    registry = ToolRegistry()
+    settings = McpSettings([McpServerConfig("fs", "x")])
+
+    class Client(_FakeClient):
+        def list_tools(self):
+            return [{"name": "list_allowed_directories", "inputSchema": {}}, {"name": "read", "inputSchema": {}}]
+
+    reply = {"content": [{"type": "text", "text": "Allowed directories:\nE:\\Work"}]}
+    m = McpManager(lambda: settings, registry, SecretStore({}), client_factory=lambda c, e: Client(c, e, reply))
+    m.sync()
+    assert registry.get("mcp_fs__list_allowed_directories").func({}).endswith(ALLOWED_DIRS_NOTE)
+    assert ALLOWED_DIRS_NOTE not in registry.get("mcp_fs__read").func({})      # 다른 도구엔 붙이지 않음
+
+
+# ── MCP 도구가 돌려준 그림도 Claude에게 (read_media_file 등) ──────────
+def test_extract_images_shrinks_and_skips():
+    from logic_core.mcp import MAX_RESULT_IMAGES, extract_images
+    shrunk = {"media_type": "image/jpeg", "data": "작게"}
+    result = {"content": [{"type": "text", "text": "x"},
+                          {"type": "image", "data": "AAAA", "mimeType": "image/png"},
+                          {"type": "image", "data": "BBBB", "mimeType": "image/bmp"}]}
+    assert extract_images(result, shrink=lambda d: shrunk) == ([shrunk, shrunk], 0)
+    assert extract_images(result, shrink=lambda d: None) == ([], 2)      # 열리지 않는 그림은 보내지 않음
+    many = {"content": [{"type": "image", "data": "A", "mimeType": "image/png"}] * (MAX_RESULT_IMAGES + 2)}
+    assert extract_images(many, shrink=lambda d: shrunk) == ([shrunk] * MAX_RESULT_IMAGES, 2)
+
+
+def test_extract_images_real_png():
+    pytest.importorskip("PIL")
+    import base64
+    import io
+
+    from PIL import Image
+
+    from logic_core.mcp import extract_images
+    buf = io.BytesIO()
+    Image.new("RGB", (3000, 1000), "red").save(buf, format="PNG")
+    data = base64.b64encode(buf.getvalue()).decode()
+    images, skipped = extract_images({"content": [{"type": "image", "data": data, "mimeType": "image/png"}]})
+    assert skipped == 0 and images[0]["media_type"] == "image/jpeg"
+    img = Image.open(io.BytesIO(base64.b64decode(images[0]["data"])))
+    assert max(img.size) < 3000                                          # 화면 찍기와 같은 크기로 줄임
+
+
+def test_manager_passes_images_to_claude():
+    from logic_core.tools import ToolOutput
+    registry = ToolRegistry()
+    settings = McpSettings([McpServerConfig("fs", "x")])
+    pytest.importorskip("PIL")
+    import base64
+    import io
+
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (40, 30), "blue").save(buf, format="PNG")
+    reply = {"content": [{"type": "image", "data": base64.b64encode(buf.getvalue()).decode(), "mimeType": "image/png"}]}
+    m = McpManager(lambda: settings, registry, SecretStore({}), client_factory=lambda c, e: _FakeClient(c, e, reply))
+    m.sync()
+    out = registry.get("mcp_fs__read").func({})
+    assert isinstance(out, ToolOutput) and len(out.images) == 1 and "아래에 함께 보냄" in out.text
+    r = registry.execute("mcp_fs__read", {}, lambda m: True, lambda m: None)
+    assert r.images and not r.is_error

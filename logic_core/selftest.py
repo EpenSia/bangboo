@@ -98,6 +98,8 @@ CHECKS = [
     Check("소리·마이크 (QtMultimedia)", True, _qt_media),
     Check("기본 그림·설정 예시", True, lambda: (_resource("assets")(), _resource("config", "settings.example.json")())[1]),
     Check("화면 설명·클립보드 그림 (Pillow)", False, _imp("PIL.Image")),
+    Check("PDF 읽기 (pypdf)", False, _imp("pypdf")),
+    Check("한글 .hwp 읽기 (olefile)", False, _imp("olefile")),
     Check("Edge 목소리 (edge-tts)", False, _imp("edge_tts", "aiohttp", "certifi")),
     Check("음성 명령 (faster-whisper)", False, _imp("faster_whisper", "ctranslate2", "tokenizers")),
     Check("음성 명령 VAD 파일", False, _whisper_assets),

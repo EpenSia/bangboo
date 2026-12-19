@@ -166,3 +166,47 @@ def test_compose_outgoing_trims_and_keeps_line_breaks():
     assert compose_outgoing("a\r\nb c d") == "a\nb\nc\nd"
     assert compose_outgoing("   \n  ") == ""
     assert compose_outgoing("/help") == "/help"
+
+
+def test_attach_label_and_placeholder():
+    from desktop.ui_logic import attach_label, attach_placeholder
+    assert attach_label([]) == ""
+    assert attach_label(["회의록.pdf"]) == "📎 회의록.pdf"
+    assert attach_label(["a.txt", "b.png", "c.md"]) == "📎 a.txt 외 2개"
+    long = "아주아주긴파일이름" * 5 + ".pdf"
+    assert attach_label([long]).endswith("…") and len(attach_label([long])) == 2 + 24
+    assert attach_placeholder([], "기본") == "기본"
+    assert "빈 Enter: 요약" in attach_placeholder(["a.txt"], "기본")
+    short = attach_placeholder(["a.txt"], "기본", short=True)
+    assert short == "📎 a.txt · 할 일 (빈 Enter: 요약)" and len(short) < 30
+
+
+def test_outgoing_text_allows_empty_only_with_attachments():
+    from desktop.ui_logic import outgoing_text
+    assert outgoing_text("  요약해줘 ", False) == "요약해줘"
+    assert outgoing_text("   ", True) == ""
+    assert outgoing_text("   ", False) is None
+
+
+def test_qt_escape_keeps_quotes():
+    from desktop.ui_logic import qt_escape
+    assert qt_escape("'실행 파일 고르기'로 \"a\" <b> & c") == "'실행 파일 고르기'로 \"a\" &lt;b&gt; &amp; c"
+
+
+def test_approval_rows_shorten_paths():
+    from desktop.ui_logic import approval_rows
+    root, rows = approval_rows([
+        "MCP 서버 'filesystem'의 'create_directory' 도구를 쓸게요 — path: C:\\Users\\U\\Downloads\\문서",
+        "MCP 서버 'filesystem'의 'move_file' 도구를 쓸게요 — source: C:\\Users\\U\\Downloads\\a.pdf, "
+        "destination: C:\\Users\\U\\Downloads\\문서\\a.pdf",
+        "메모를 지울게요",
+    ])
+    assert root == "C:\\Users\\U\\Downloads"
+    assert rows == [("폴더 만들기", "문서"), ("옮기기", "a.pdf  →  문서\\a.pdf"), ("", "메모를 지울게요")]
+
+
+def test_approval_rows_without_common_folder():
+    from desktop.ui_logic import approval_rows
+    root, rows = approval_rows(["MCP 서버 's'의 'move_file' 도구를 쓸게요 — source: C:\\a.txt, destination: D:\\b.txt",
+                                "MCP 서버 's'의 'other' 도구를 쓸게요 — x: 1"])
+    assert root == "" and rows == [("옮기기", "C:\\a.txt  →  D:\\b.txt"), ("other", "x: 1")]

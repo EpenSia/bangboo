@@ -268,3 +268,111 @@ def test_failed_answer_is_not_repeated_from_memory(tmp_path):
     assert reply.subtitle == "어... 잘 못 알아들었어요."
     last = core.memory.short.to_messages()[-1]["content"]
     assert "잘 못 알아들었어요" not in last and "제대로 답하지 못했어요" in last
+
+
+# ── 끌어다 놓은 파일 ──────────────────────────────────────
+def test_attachment_is_sent_this_turn_but_only_named_in_memory(tmp_path):
+    from logic_core.attachments import load_attachment
+    doc = tmp_path / "회의록.txt"
+    doc.write_text("결론: 다음 주 금요일 배포", encoding="utf-8")
+    llm = FakeLLM(answer("다음 주 금요일에 배포하기로 했어요."), answer("다시 끌어다 놓아 주세요."))
+    core = LogicCore(llm, data_dir=tmp_path / "data")
+
+    core.talk("요약해줘", now=NOW, attachments=[load_attachment(doc)])
+    sent = llm.calls[0]["messages"][-1]
+    assert sent["role"] == "user" and isinstance(sent["content"], list)
+    assert "주인의 부탁: 요약해줘" in sent["content"][0]["text"]
+    assert "결론: 다음 주 금요일 배포" in sent["content"][1]["text"]
+
+    core.talk("그 파일 다시 봐줘", now=NOW + timedelta(minutes=1))
+    history = llm.calls[1]["messages"]
+    remembered = [m for m in history if m["role"] == "user" and isinstance(m["content"], str) and "회의록.txt" in m["content"]]
+    assert remembered and "결론" not in remembered[0]["content"]     # 다음 대화에는 이름만
+    assert all("결론: 다음 주" not in json.dumps(m, ensure_ascii=False) for m in history[:-1])
+
+
+def test_talk_without_attachments_sends_plain_text(tmp_path):
+    llm = FakeLLM(answer())
+    LogicCore(llm, data_dir=tmp_path).talk("안녕", now=NOW)
+    assert llm.calls[0]["messages"][-1] == {"role": "user", "content": "안녕"}
+
+
+def test_attachment_facts_not_remembered_unless_asked(tmp_path):
+    from logic_core.attachments import load_attachment
+    doc = tmp_path / "발표.txt"
+    doc.write_text("발표자: 김철수, 2026.11", encoding="utf-8")
+    fact = {"type": "fact", "key": "포트폴리오", "value": "발표 자료 (김철수, 2026.11)"}
+    llm = FakeLLM(answer(remember=[fact]), answer(remember=[fact]))
+    core = LogicCore(llm, data_dir=tmp_path / "data")
+    reply = core.talk("분석해줘", now=NOW, attachments=[load_attachment(doc)])
+    assert reply.remembered == []                                  # 파일 내용은 저장 안 함
+    reply = core.talk("이 내용 기억해줘", now=NOW + timedelta(minutes=1), attachments=[load_attachment(doc)])
+    assert reply.remembered and reply.remembered[0]["value"].startswith("발표 자료")   # 부탁하면 저장
+
+
+# ── 한 번에 여러 개 허락받기 (목록 창) ──────────────────────
+def batch_calls(*items):
+    calls = [ToolCall(f"c{i}", name, args) for i, (name, args) in enumerate(items)]
+    return LLMResponse("", calls, [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.input} for c in calls])
+
+
+def move_registry(done):
+    reg = ToolRegistry()
+    reg.register(Tool("move", "옮기기", {"type": "object"}, lambda a: done.append(a["f"]) or "ok", "approve",
+                      describe_action=lambda a: f"{a['f']} 옮기기"))
+    reg.register(Tool("look", "보기", {"type": "object"}, lambda a: "목록", "free"))
+    return reg
+
+
+def test_batch_asks_once_and_skips_unchecked(tmp_path):
+    from logic_core.core import EXCLUDED_TEXT, BatchAnswer
+    done, asked, single = [], [], []
+    llm = FakeLLM(batch_calls(("look", {}), ("move", {"f": "a"}), ("move", {"f": "b"}), ("move", {"f": "c"})), answer())
+    core = LogicCore(llm, data_dir=tmp_path, tools=move_registry(done), approver=lambda m: single.append(m) or False,
+                     batch_approver=lambda texts: asked.append(texts) or BatchAnswer([True, False, True]))
+    core.talk("정리해줘", now=NOW)
+    assert asked == [["a 옮기기", "b 옮기기", "c 옮기기"]] and single == []      # 읽기 도구는 목록에 안 들어감
+    assert done == ["a", "c"]
+    results = llm.calls[1]["messages"][-1]["content"]
+    assert [r["content"] for r in results][2] == EXCLUDED_TEXT
+    from logic_core.core import BATCH_ALLOWED_NOTE
+    assert results[1]["content"].startswith("ok") and results[1]["content"].endswith(BATCH_ALLOWED_NOTE)
+    assert BATCH_ALLOWED_NOTE not in results[0]["content"]            # 허락이 필요 없던 도구엔 안 붙음
+
+
+def test_batch_closed_window_denies_all(tmp_path):
+    done = []
+    llm = FakeLLM(batch_calls(("move", {"f": "a"}), ("move", {"f": "b"})), answer())
+    core = LogicCore(llm, data_dir=tmp_path, tools=move_registry(done), batch_approver=lambda texts: None)
+    core.talk("정리해줘", now=NOW)
+    assert done == []
+
+
+def test_allow_rest_skips_later_questions_until_next_talk(tmp_path):
+    from logic_core.core import BatchAnswer
+    done, asked, single, noted = [], [], [], []
+    llm = FakeLLM(batch_calls(("move", {"f": "a"}), ("move", {"f": "b"})),
+                  batch_calls(("move", {"f": "c"})), answer(),
+                  batch_calls(("move", {"f": "d"})), answer())
+    core = LogicCore(llm, data_dir=tmp_path, tools=move_registry(done),
+                     approver=lambda m: single.append(m) or True, notifier=noted.append,
+                     batch_approver=lambda texts: asked.append(texts) or BatchAnswer([True, True], allow_rest=True))
+    core.talk("정리해줘", now=NOW)
+    assert done == ["a", "b", "c"] and single == [] and "c 옮기기" in noted   # 묻지 않아도 기록엔 남김
+    core.talk("하나 더", now=NOW)
+    assert single == ["d 옮기기"]                                            # 다음 부탁부터는 다시 물음
+
+
+def test_single_approval_still_uses_approver(tmp_path):
+    from logic_core.core import BatchAnswer
+    done, single = [], []
+    llm = FakeLLM(batch_calls(("move", {"f": "a"})), answer())
+    core = LogicCore(llm, data_dir=tmp_path, tools=move_registry(done), approver=lambda m: single.append(m) or True,
+                     batch_approver=lambda texts: BatchAnswer([False]))
+    core.talk("옮겨줘", now=NOW)
+    assert single == ["a 옮기기"] and done == ["a"]
+
+
+def test_tool_rules_say_list_window_is_the_plan_check():
+    from logic_core.core import TOOL_RULES
+    assert "목록 창이 곧 계획 확인" in TOOL_RULES and "말로 먼저 계획을 묻지 말고" in TOOL_RULES

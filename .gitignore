@@ -6,3 +6,5 @@ data/
 config/settings.json
 build/
 dist/
+# 빌드 뒤 셀프 점검 결과 (build.ps1이 만듦)
+selftest.txt
